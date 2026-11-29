@@ -4,6 +4,7 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"time"
 
 	"uplarr/internal/sftpclient"
 )
@@ -78,6 +79,32 @@ func secureHandler(next http.Handler) http.Handler {
 	cop := http.NewCrossOriginProtection()
 	return securityHeaders(cop.Handler(requireJSONBody(next)))
 }
+
+// streamWriteTimeout bounds each single write of a long response (log stream,
+// download), replacing the server-wide WriteTimeout that bounds the whole
+// response.
+const streamWriteTimeout = 30 * time.Second
+
+// deadlineWriter renews the connection's write deadline before every write.
+type deadlineWriter struct {
+	http.ResponseWriter
+	rc *http.ResponseController
+}
+
+func renewingWriter(w http.ResponseWriter) http.ResponseWriter {
+	return deadlineWriter{ResponseWriter: w, rc: http.NewResponseController(w)}
+}
+
+func (d deadlineWriter) Write(p []byte) (int, error) {
+	_ = d.rc.SetWriteDeadline(time.Now().Add(streamWriteTimeout))
+	return d.ResponseWriter.Write(p)
+}
+
+// Flush keeps http.Flusher working through the wrapper.
+func (d deadlineWriter) Flush() { _ = d.rc.Flush() }
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (d deadlineWriter) Unwrap() http.ResponseWriter { return d.ResponseWriter }
 
 // connectErrorMessage maps an SFTP connection error to a message that is safe
 // to return to the client.

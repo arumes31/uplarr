@@ -97,6 +97,7 @@ func TestQueueManager_ShutdownInterruptsStalledSFTPIO(t *testing.T) {
 		unblocked: make(chan struct{}),
 	}
 	t.Cleanup(client.Close)
+	t.Cleanup(queue.SetShutdownGrace(100 * time.Millisecond))
 
 	oldNewClient := queue.NewClient
 	queue.NewClient = func(models.UploadRequest) queue.ClientInterface { return client }
@@ -582,10 +583,7 @@ func TestQueueManager_UploadsThroughValidatedRoot(t *testing.T) {
 		t.Fatal("upload was not started")
 	}
 
-	wantRoot, err := filepath.EvalSymlinks(localDir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	wantRoot := localDir // the worker opens LOCAL_DIR as configured
 	if client.rootName != wantRoot || client.name != "file.txt" {
 		t.Fatalf("upload got root %q name %q, want root %q name %q", client.rootName, client.name, wantRoot, "file.txt")
 	}
@@ -603,6 +601,7 @@ func TestQueueManager_UploadsThroughValidatedRoot(t *testing.T) {
 // A restart must not turn an in-flight upload into a failure: the task has to
 // come back as Pending so it resumes.
 func TestQueueManager_ShutdownKeepsRunningTaskPending(t *testing.T) {
+	t.Cleanup(queue.SetShutdownGrace(50 * time.Millisecond))
 	localDir := t.TempDir()
 	configDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(localDir, "big.bin"), []byte("data"), 0600); err != nil {
@@ -630,12 +629,17 @@ func TestQueueManager_ShutdownKeepsRunningTaskPending(t *testing.T) {
 	queue.NewClient = func(models.UploadRequest) queue.ClientInterface { return client2 }
 	qm2 := queue.NewQueueManager(localDir, configDir)
 	defer qm2.Shutdown()
-	if got := qm2.GetTasks(); len(got) != 1 || got[0].Error != "" || (got[0].Status != models.TaskPending && got[0].Status != models.TaskRunning) {
+	got := qm2.GetTasks()
+	if len(got) != 1 {
+		t.Fatalf("after restart got %d tasks, want 1", len(got))
+	}
+	if got[0].Error != "" || (got[0].Status != models.TaskPending && got[0].Status != models.TaskRunning) {
 		t.Fatalf("after restart got %+v, want the task back in the queue without an error", got[0])
 	}
 }
 
 func TestQueueManager_RejectsSameRemoteTarget(t *testing.T) {
+	t.Cleanup(queue.SetShutdownGrace(50 * time.Millisecond))
 	localDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(localDir, "2025"), 0750); err != nil {
 		t.Fatal(err)
@@ -669,6 +673,13 @@ func TestQueueManager_RejectsSameRemoteTarget(t *testing.T) {
 	}
 	if err := qm.AddTasks([]string{"2026/IMG_0001.jpg"}, models.UploadRequest{RemoteDir: "/other"}); err != nil {
 		t.Fatalf("same name into a different remote dir was refused: %v", err)
+	}
+	if err := qm.AddTasks([]string{"2026/IMG_0001.jpg"}, models.UploadRequest{RemoteDir: "/upload", Host: "server-b"}); err != nil {
+		t.Fatalf("same path on a different server was refused: %v", err)
+	}
+	// A file named like another upload's partial file must not share it.
+	if err := qm.AddTasks([]string{"clip.tmp", "clip"}, models.UploadRequest{RemoteDir: "/tmpcase"}); err == nil {
+		t.Fatal("clip.tmp and clip were accepted together; clip's partial file is clip.tmp")
 	}
 }
 

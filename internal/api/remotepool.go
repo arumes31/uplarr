@@ -1,7 +1,6 @@
 package api
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"sync"
 	"time"
@@ -29,12 +28,11 @@ func newRemotePool(idle time.Duration) *remotePool {
 	return &remotePool{idle: idle, clients: make(map[string]*pooledClient)}
 }
 
-// poolKey identifies a connection config. It is hashed so credentials are not
-// kept around as map keys in plain text.
+// poolKey identifies a connection config. It lives only in this process's
+// memory, like the request it came from.
 func poolKey(req models.UploadRequest) string {
 	b, _ := json.Marshal([]any{req.Host, req.Port, req.User, req.Password, req.KeyPath, req.SkipHostKeyVerification, req.RemoteDir})
-	sum := sha256.Sum256(b)
-	return string(sum[:])
+	return string(b)
 }
 
 // get returns a connected client and a release func that must be called with

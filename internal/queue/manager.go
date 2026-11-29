@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -27,6 +28,16 @@ var OsOpenRoot = os.OpenRoot
 // whole file for every task start and finish.
 var saveDelay = 2 * time.Second
 
+// shutdownGrace is how long Shutdown lets interrupted uploads clean up (trim a
+// partial file back to its last contiguous byte) over a still-open connection
+// before it force-closes them.
+var shutdownGrace = 3 * time.Second
+
+// existsRefresh bounds how often GetTasks re-checks whether the local files of
+// finished tasks still exist, so a restored file shows Retry again without a
+// stat of the whole queue on every poll.
+const existsRefresh = 30 * time.Second
+
 const stateFile = ".queue_state.json"
 
 // LocalRel turns a client-supplied path into a path relative to LOCAL_DIR.
@@ -34,7 +45,9 @@ const stateFile = ".queue_state.json"
 // rejected. os.Root enforces the same boundary, symlinks included, at open
 // time, so callers must still go through a root.
 func LocalRel(p string) (string, bool) {
-	rel := filepath.Clean(strings.TrimLeft(filepath.FromSlash(p), `/\`))
+	// Only this platform's separator is stripped: on Linux a backslash is a
+	// valid file name character.
+	rel := filepath.Clean(strings.TrimLeft(filepath.FromSlash(p), string(filepath.Separator)))
 	return rel, filepath.IsLocal(rel)
 }
 
@@ -107,6 +120,15 @@ type QueueManager struct {
 	encCache map[string]string
 	dirty    bool
 	saveCh   chan struct{}
+	// activeTargets reserves the remote file of every upload whose worker is
+	// still running, even after its row was removed from the queue.
+	activeTargets   map[string]activeTarget
+	existsCheckedAt time.Time
+}
+
+type activeTarget struct {
+	target string
+	name   string
 }
 
 type retainedSecret struct {
@@ -142,6 +164,7 @@ func NewQueueManager(localDir, configDir string) *QueueManager {
 		retained:      make(map[string]retainedSecret),
 		encCache:      make(map[string]string),
 		saveCh:        make(chan struct{}, 1),
+		activeTargets: make(map[string]activeTarget),
 	}
 	qm.loadState()
 	qm.wg.Add(2)
@@ -221,7 +244,6 @@ func (qm *QueueManager) openConfig(d diskTask) models.UploadRequest {
 // saveStateLocked writes the queue state now. Callers must hold qm.mu for
 // writing; everything else should call markDirty.
 func (qm *QueueManager) saveStateLocked() {
-	qm.dirty = false
 	dt := make([]diskTask, 0, len(qm.tasks))
 	cache := make(map[string]string, len(qm.tasks))
 	for _, t := range qm.tasks {
@@ -251,7 +273,11 @@ func (qm *QueueManager) saveStateLocked() {
 	}
 	if err := root.Rename(stateFile+".tmp", stateFile); err != nil {
 		logger.Error(fmt.Sprintf("failed to save queue state: %v", err))
+		return
 	}
+	// Only a completed write clears dirty, so a failed save is retried on the
+	// next change or at shutdown.
+	qm.dirty = false
 }
 
 // markDirty schedules a state save. Callers must hold qm.mu for writing.
@@ -351,17 +377,27 @@ func (qm *QueueManager) Shutdown() {
 	qm.trigger()
 	qm.wg.Wait()
 
-	qm.mu.RLock()
-	closers := make([]func(), 0, len(qm.activeClosers))
-	for _, closeClient := range qm.activeClosers {
-		closers = append(closers, closeClient)
+	// Cancelling stops the transfers; give them a moment to trim their
+	// partial files over the open connection, then force-close stragglers.
+	done := make(chan struct{})
+	go func() {
+		qm.taskWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(shutdownGrace):
+		qm.mu.RLock()
+		closers := make([]func(), 0, len(qm.activeClosers))
+		for _, closeClient := range qm.activeClosers {
+			closers = append(closers, closeClient)
+		}
+		qm.mu.RUnlock()
+		for _, closeClient := range closers {
+			closeClient()
+		}
+		<-done
 	}
-	qm.mu.RUnlock()
-	for _, closeClient := range closers {
-		closeClient()
-	}
-
-	qm.taskWG.Wait()
 	qm.flushState()
 }
 
@@ -442,11 +478,44 @@ func (qm *QueueManager) UpdateHostLimiter(host string, rateLimitKBps, minLimitKB
 	}
 }
 
-// remoteTarget is the remote file a task writes. Uploads are flattened into
-// the remote directory, so two tasks with the same target would overwrite
-// each other (and share one .tmp file while both run).
-func remoteTarget(remoteDir, fileName string) string {
-	return path.Join(path.Clean(filepath.ToSlash(remoteDir)), path.Base(filepath.ToSlash(fileName)))
+// remoteTarget is the remote file a task writes, scoped to its server.
+// Uploads are flattened into the remote directory, so two tasks with the same
+// target would overwrite each other and share one .tmp file.
+func remoteTarget(cfg models.UploadRequest, remoteDir, fileName string) string {
+	name := path.Base(filepath.ToSlash(filepath.Clean(fileName)))
+	return net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)) + path.Join(path.Clean(filepath.ToSlash(remoteDir)), name)
+}
+
+// reservedLocked maps every remote file (and its .tmp partial) that a queued,
+// running or still-finishing upload may write to that upload's file name.
+// skipID leaves one task out. Callers must hold qm.mu.
+func (qm *QueueManager) reservedLocked(skipID string) map[string]string {
+	taken := make(map[string]string)
+	for _, t := range qm.tasks {
+		if t.ID != skipID && (t.Status == models.TaskPending || t.Status == models.TaskRunning || t.Status == models.TaskPaused) {
+			target := remoteTarget(t.Config, t.RemoteDir, t.FileName)
+			taken[target], taken[target+".tmp"] = t.FileName, t.FileName
+		}
+	}
+	for id, a := range qm.activeTargets {
+		if id != skipID {
+			taken[a.target], taken[a.target+".tmp"] = a.name, a.name
+		}
+	}
+	return taken
+}
+
+// claimTarget reserves target and its .tmp partial in taken, or explains the
+// clash. Checking the .tmp name too keeps "clip.tmp" and "clip" apart: the
+// partial file of one must never be the final file of the other.
+func claimTarget(taken map[string]string, target, name string) error {
+	for _, k := range []string{target, target + ".tmp"} {
+		if other, ok := taken[k]; ok {
+			return fmt.Errorf("%s and %s would both write %s on the server", other, name, k)
+		}
+	}
+	taken[target], taken[target+".tmp"] = name, name
+	return nil
 }
 
 // AddTasks queues one task per file. It refuses the whole batch if two files
@@ -459,18 +528,11 @@ func (qm *QueueManager) AddTasks(fileNames []string, config models.UploadRequest
 	qm.mu.Lock()
 	defer qm.mu.Unlock()
 
-	taken := make(map[string]string)
-	for _, t := range qm.tasks {
-		if t.Status == models.TaskPending || t.Status == models.TaskRunning || t.Status == models.TaskPaused {
-			taken[remoteTarget(t.RemoteDir, t.FileName)] = t.FileName
-		}
-	}
+	taken := qm.reservedLocked("")
 	for _, fileName := range fileNames {
-		target := remoteTarget(config.RemoteDir, fileName)
-		if other, ok := taken[target]; ok {
-			return fmt.Errorf("%s and %s would both be uploaded to %s", other, fileName, target)
+		if err := claimTarget(taken, remoteTarget(config, config.RemoteDir, fileName), fileName); err != nil {
+			return err
 		}
-		taken[target] = fileName
 	}
 
 	for _, fileName := range fileNames {
@@ -555,12 +617,17 @@ func (qm *QueueManager) processTask(nextTask *models.Task) {
 
 	taskCtx, taskCancel := context.WithCancel(qm.ctx)
 	qm.activeCancels[nextTask.ID] = taskCancel
+	qm.activeTargets[nextTask.ID] = activeTarget{
+		target: remoteTarget(nextTask.Config, nextTask.RemoteDir, nextTask.FileName),
+		name:   nextTask.FileName,
+	}
 	qm.mu.Unlock()
 
 	defer taskCancel()
 	defer func() {
 		qm.mu.Lock()
 		delete(qm.activeCancels, nextTask.ID)
+		delete(qm.activeTargets, nextTask.ID)
 		qm.mu.Unlock()
 	}()
 
@@ -677,13 +744,34 @@ func (qm *QueueManager) GetTasks() []*models.Task {
 		copyTask := *t
 		snapshot[i] = &copyTask
 	}
+	refresh := time.Since(qm.existsCheckedAt) > existsRefresh
 	qm.mu.RUnlock()
 
-	// Finished tasks carry LocalFileExists from when they finished; Retry
-	// re-checks the file, so polling never stats the whole queue.
-	for _, copyTask := range snapshot {
-		if copyTask.Status != models.TaskFailed && copyTask.Status != models.TaskCompleted {
-			copyTask.LocalFileExists = true
+	finished := func(t *models.Task) bool {
+		return t.Status == models.TaskFailed || t.Status == models.TaskCompleted
+	}
+	// Finished tasks carry LocalFileExists, re-checked at most every
+	// existsRefresh, so polling does not stat the whole queue every second.
+	if refresh {
+		exists := make(map[string]bool)
+		for _, c := range snapshot {
+			if finished(c) {
+				c.LocalFileExists = qm.localFileExists(c.FileName)
+				exists[c.ID] = c.LocalFileExists
+			}
+		}
+		qm.mu.Lock()
+		qm.existsCheckedAt = time.Now()
+		for _, t := range qm.tasks {
+			if v, ok := exists[t.ID]; ok && finished(t) {
+				t.LocalFileExists = v
+			}
+		}
+		qm.mu.Unlock()
+	}
+	for _, c := range snapshot {
+		if !finished(c) {
+			c.LocalFileExists = true
 		}
 	}
 	return snapshot
@@ -776,6 +864,9 @@ func (qm *QueueManager) ControlTask(id string, action string) (bool, error) {
 					if _, err := os.Stat(fullPath); err != nil {
 						return false, fmt.Errorf("local file no longer exists: %s", t.FileName)
 					}
+					if err := claimTarget(qm.reservedLocked(t.ID), remoteTarget(t.Config, t.RemoteDir, t.FileName), t.FileName); err != nil {
+						return false, err
+					}
 
 					t.Status = models.TaskPending
 					t.Error = ""
@@ -795,11 +886,15 @@ func (qm *QueueManager) ControlTask(id string, action string) (bool, error) {
 
 	if action == "retry_all_failed" {
 		found := false
+		taken := qm.reservedLocked("")
 		for _, t := range qm.tasks {
 			if t.Status == models.TaskFailed {
 				fullPath := filepath.Join(qm.localDir, t.FileName)
 				if _, err := os.Stat(fullPath); err != nil {
 					continue // file missing, skip
+				}
+				if claimTarget(taken, remoteTarget(t.Config, t.RemoteDir, t.FileName), t.FileName) != nil {
+					continue // another upload writes the same remote file
 				}
 				t.Status = models.TaskPending
 				t.Error = ""

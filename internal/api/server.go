@@ -446,8 +446,10 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 	})
 
 	mux.HandleFunc("/api/logs", withAuth(func(w http.ResponseWriter, r *http.Request) {
-		// The stream never ends, so lift the server-wide WriteTimeout for it.
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+		// The stream never ends: renew the write deadline on every write
+		// instead of the server-wide WriteTimeout, so only a stalled client
+		// is cut off.
+		w = renewingWriter(w)
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
@@ -615,8 +617,9 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 			return
 		}
 
-		// Downloads can outlast the server-wide WriteTimeout.
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+		// Downloads can outlast the server-wide WriteTimeout; renew the
+		// deadline per write so only a stalled client is cut off.
+		w = renewingWriter(w)
 
 		rel, ok := queue.LocalRel(r.URL.Query().Get("path"))
 		if !ok {
@@ -749,8 +752,8 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 		case "delete":
 			errAct = client.Remove(req.Path)
 		case "rename":
-			remoteDir := pathpkg.Dir(strings.ReplaceAll(req.Path, "\\", "/"))
-			errAct = client.Rename(req.Path, pathpkg.Join(remoteDir, req.NewName))
+			// SFTP paths are POSIX; keep source and target in one form.
+			errAct = client.Rename(req.Path, pathpkg.Join(pathpkg.Dir(req.Path), req.NewName))
 		case "mkdir":
 			errAct = client.Mkdir(req.Path)
 		}
@@ -803,7 +806,9 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 				invalidFiles = append(invalidFiles, file)
 				continue
 			}
-			validFiles = append(validFiles, file)
+			// Queue the normalised path, so admission checks and the
+			// worker see the same file name.
+			validFiles = append(validFiles, filepath.ToSlash(rel))
 		}
 		if len(invalidFiles) > 0 {
 			w.Header().Set("Content-Type", "application/json")
@@ -817,12 +822,13 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 
 		w.Header().Set("Content-Type", "application/json")
 		if len(validFiles) > 0 {
+			// Apply the requested limits before the batch can start.
+			qm.UpdateHostLimiter(req.Host, req.RateLimitKBps, req.MinLimitKBps, req.MaxLatencyMs, req.ConcurrentFiles)
 			if err := qm.AddTasks(validFiles, req); err != nil {
 				w.WriteHeader(http.StatusConflict)
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 				return
 			}
-			qm.UpdateHostLimiter(req.Host, req.RateLimitKBps, req.MinLimitKBps, req.MaxLatencyMs, req.ConcurrentFiles)
 		}
 
 		_ = json.NewEncoder(w).Encode(map[string]string{"message": "Tasks added to queue"})

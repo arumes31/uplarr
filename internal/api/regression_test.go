@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"uplarr/internal/models"
 	"uplarr/internal/queue"
@@ -74,17 +75,25 @@ func TestRemotePoolReusesAndDropsConnections(t *testing.T) {
 		t.Fatalf("connects = %d, want 1 shared connection", connects)
 	}
 
-	// A failed operation drops the connection; the next request reconnects.
-	_, release, _ = p.get(models.UploadRequest{Host: "h", User: "u", Password: "other"})
-	release(errors.New("connection lost"))
-	if connects != 2 || closes == 0 {
-		t.Fatalf("connects = %d, closes = %d after a failed operation", connects, closes)
-	}
-
 	// Idle connections are closed on the next request (idle timeout is 0 here).
 	_, release, _ = p.get(models.UploadRequest{Host: "other"})
 	release(nil)
-	if len(p.clients) != 1 {
-		t.Fatalf("idle connections were not pruned: %d left", len(p.clients))
+	if len(p.clients) != 1 || closes != 1 {
+		t.Fatalf("idle connection was not pruned: %d cached, %d closed", len(p.clients), closes)
+	}
+
+	// A failed operation drops the connection even when it is not idle; the
+	// next request with the same config reconnects.
+	p = newRemotePool(time.Hour)
+	connects, closes = 0, 0
+	_, release, _ = p.get(req)
+	release(errors.New("connection lost"))
+	if closes != 1 {
+		t.Fatalf("failed connection was not closed (closes = %d)", closes)
+	}
+	_, release, _ = p.get(req)
+	release(nil)
+	if connects != 2 {
+		t.Fatalf("connects = %d, want a reconnect after the failure", connects)
 	}
 }

@@ -164,7 +164,7 @@ the Web UI. The two `UPLARR_SFTP_*` variables tune transport throughput — see
 
 ## 💾 Storage & Persistence
 
-Uplarr maintains a background queue that survives container and process restarts. Uploads that are running when the app stops go back to *Pending* and resume from the partial `.tmp` file on the server.
+Uplarr maintains a background queue that survives container and process restarts. Uploads that are running when the app stops go back to *Pending* and resume from the partial `.tmp` file on the server. Queue changes are saved within about two seconds and always on a clean shutdown; if the process is killed abruptly, changes from those last seconds can be missing.
 
 - **State File**: `.queue_state.json` (SFTP passwords are stored AES-GCM encrypted with the key from `UPLARR_SECRET_KEY` or `.secret_key`)
 - **Location**: Stored in your configured `CONFIG_DIR` (defaults to `./config`).
