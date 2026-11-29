@@ -382,11 +382,19 @@ section { padding: 8px 12px; }
 }
 
 #queue-table th {
-    background: rgba(10, 15, 30, 0.6);
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: #0d1426;
     padding: 4px 8px;
     text-align: left;
     color: var(--text-muted);
 }
+
+/* Running-task ring: the track is dimmed text colour, the arc shows progress from 12 o'clock. */
+.progress-ring { transform: rotate(-90deg); vertical-align: middle; }
+.progress-ring .progress-bg { opacity: 0.2; }
+.progress-ring__circle { stroke: var(--accent-primary); stroke-linecap: round; }
 
 #queue-table td { padding: 2px 8px; border-bottom: 1px solid rgba(255,255,255,0.03); }
 
