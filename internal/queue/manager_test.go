@@ -674,7 +674,13 @@ func TestQueueManager_RejectsSameRemoteTarget(t *testing.T) {
 	if err := qm.AddTasks([]string{"2026/IMG_0001.jpg"}, models.UploadRequest{RemoteDir: "/other"}); err != nil {
 		t.Fatalf("same name into a different remote dir was refused: %v", err)
 	}
-	if err := qm.AddTasks([]string{"2026/IMG_0001.jpg"}, models.UploadRequest{RemoteDir: "/upload", Host: "server-b"}); err != nil {
+	if err := qm.AddTasks([]string{"x/IMG_0001.jpg"}, models.UploadRequest{RemoteDir: "/upload", Host: "SERVER-B"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := qm.AddTasks([]string{"y/IMG_0001.jpg"}, models.UploadRequest{RemoteDir: "/upload", Host: "server-b"}); err == nil {
+		t.Fatal("host names differing only in case were treated as different servers")
+	}
+	if err := qm.AddTasks([]string{"2026/IMG_0001.jpg"}, models.UploadRequest{RemoteDir: "/upload", Host: "server-c"}); err != nil {
 		t.Fatalf("same path on a different server was refused: %v", err)
 	}
 	// A file named like another upload's partial file must not share it.

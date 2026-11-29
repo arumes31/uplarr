@@ -129,6 +129,9 @@ type QueueManager struct {
 type activeTarget struct {
 	target string
 	name   string
+	// run identifies the worker that owns the entry, so a finishing worker
+	// never removes the entries of a retry that already started.
+	run *struct{}
 }
 
 type retainedSecret struct {
@@ -483,7 +486,8 @@ func (qm *QueueManager) UpdateHostLimiter(host string, rateLimitKBps, minLimitKB
 // target would overwrite each other and share one .tmp file.
 func remoteTarget(cfg models.UploadRequest, remoteDir, fileName string) string {
 	name := path.Base(filepath.ToSlash(filepath.Clean(fileName)))
-	return net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)) + path.Join(path.Clean(filepath.ToSlash(remoteDir)), name)
+	// Host names are case-insensitive: NAS.local and nas.local are one server.
+	return net.JoinHostPort(strings.ToLower(cfg.Host), strconv.Itoa(cfg.Port)) + path.Join(path.Clean(filepath.ToSlash(remoteDir)), name)
 }
 
 // reservedLocked maps every remote file (and its .tmp partial) that a queued,
@@ -617,17 +621,21 @@ func (qm *QueueManager) processTask(nextTask *models.Task) {
 
 	taskCtx, taskCancel := context.WithCancel(qm.ctx)
 	qm.activeCancels[nextTask.ID] = taskCancel
+	run := new(struct{})
 	qm.activeTargets[nextTask.ID] = activeTarget{
 		target: remoteTarget(nextTask.Config, nextTask.RemoteDir, nextTask.FileName),
 		name:   nextTask.FileName,
+		run:    run,
 	}
 	qm.mu.Unlock()
 
 	defer taskCancel()
 	defer func() {
 		qm.mu.Lock()
-		delete(qm.activeCancels, nextTask.ID)
-		delete(qm.activeTargets, nextTask.ID)
+		if a, ok := qm.activeTargets[nextTask.ID]; ok && a.run == run {
+			delete(qm.activeCancels, nextTask.ID)
+			delete(qm.activeTargets, nextTask.ID)
+		}
 		qm.mu.Unlock()
 	}()
 
