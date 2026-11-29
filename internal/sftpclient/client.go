@@ -44,9 +44,23 @@ const defaultMaxPacket = 32768
 const maxPacketCeiling = 128 * 1024
 
 // PartialSuffix names the partial file an upload writes before renaming it to
-// the final name. Files with this suffix are never queued, so a partial file
-// can never be the finished upload of another file.
+// the final name; the partial's checkpoint file adds checkpointSuffix. Local
+// files whose names contain PartialSuffix are never queued (IsReservedName),
+// so neither can ever be the finished upload of another file.
 const PartialSuffix = ".uplarr-part"
+
+const checkpointSuffix = ".ok"
+
+// checkpointEvery is how much data is sent between resume checkpoints. Each
+// segment is fully acknowledged before its end is recorded, so a resume never
+// relies on bytes that concurrent writes may have left as a gap.
+var checkpointEvery int64 = 64 * 1024 * 1024
+
+// IsReservedName reports whether a local file name collides with the names
+// used for partial uploads and their checkpoints.
+func IsReservedName(name string) bool {
+	return strings.Contains(path.Base(filepath.ToSlash(name)), PartialSuffix)
+}
 
 // tunable returns an env-provided int within [lo,hi], or fallback. An invalid
 // value warns and falls back rather than failing the connection, so a typo in a
@@ -258,10 +272,6 @@ type SFTPClient struct {
 	Limiter          *Limiter
 	sshClient        *ssh.Client
 	sftpClient       SFTPClientInterface
-	// writeWindow is the most data pkg/sftp keeps in flight per file
-	// (maxPacket * maxRequests). Only the last writeWindow bytes of an
-	// interrupted partial file can contain a gap.
-	writeWindow int64
 }
 
 // progressReader is the outermost reader handed to pkg/sftp. It stops the
@@ -373,7 +383,6 @@ func (s *SFTPClient) Connect() error {
 
 	maxPacket := tunable("UPLARR_SFTP_MAX_PACKET", defaultMaxPacket, 1024, maxPacketCeiling)
 	maxRequests := tunable("UPLARR_SFTP_MAX_REQUESTS", DefaultMaxConcurrentRequestsPerFile, 1, 1024)
-	s.writeWindow = int64(maxPacket) * int64(maxRequests)
 	logger.Info(fmt.Sprintf("SFTP transport: maxPacket=%d bytes, maxRequests=%d, concurrentWrites=true", maxPacket, maxRequests))
 
 	sftpClient, err := sftp.NewClient(client,
@@ -613,81 +622,46 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 	var remoteFile SFTPFile
 	var startOffset int64
 
-	// Check for partial file to resume
-	remoteStat, err := s.sftpClient.Stat(tempRemotePath)
-	if err == nil {
-		if remoteStat.Size() > 0 && remoteStat.Size() < localStat.Size() {
-			logger.Info(fmt.Sprintf("Partial file found (%d/%d bytes). Attempting to resume...", remoteStat.Size(), localStat.Size()))
-			rf, errOpen := s.sftpClient.OpenFile(tempRemotePath, os.O_RDWR)
-			if errOpen == nil {
-				// Verify prefix content matches to prevent corruption.
-				// Cap verification at 1MB to avoid OOM for large resume offsets.
-				match := false
-				const maxPrefix = 1024 * 1024
-				checkSize := remoteStat.Size()
-				if checkSize > maxPrefix {
-					checkSize = maxPrefix
-				}
-
-				remotePrefix := make([]byte, checkSize)
-				_, errRead := io.ReadFull(rf, remotePrefix)
-				if errRead == nil {
-					localPrefix := make([]byte, checkSize)
-					_, errLSeek := localFile.Seek(0, io.SeekStart)
-					if errLSeek == nil {
-						_, errLRead := io.ReadFull(localFile, localPrefix)
-						if errLRead == nil && bytes.Equal(remotePrefix, localPrefix) {
-							match = true
-						}
-					}
-				}
-
-				// With concurrent writes, a transfer that failed or was killed
-				// can leave a gap: a later write landed after an earlier one
-				// was lost. Such a gap can only lie within the last
-				// writeWindow bytes, so resume that far back and rewrite them.
-				window := s.writeWindow
-				if window <= 0 {
-					window = int64(defaultMaxPacket) * DefaultMaxConcurrentRequestsPerFile
-				}
-				safeOffset := remoteStat.Size() - window
-				if match && safeOffset <= 0 {
-					logger.Info(fmt.Sprintf("Partial file %s is within one write window, restarting from zero.", tempRemotePath))
-					match = false
-					_ = rf.Close()
-				} else if !match {
-					logger.Warn(fmt.Sprintf("Partial file content mismatch for %s, restarting from zero.", tempRemotePath))
-					_ = rf.Close()
-				}
-
-				if match {
-					offset, errSeek := rf.Seek(safeOffset, io.SeekStart)
-					if errSeek == nil {
-						_, errLSeek := localFile.Seek(offset, io.SeekStart)
-						if errLSeek == nil {
-							remoteFile = rf
-							startOffset = offset
-							logger.Info(fmt.Sprintf("Verified prefix matches. Resuming from offset %d (rewound %d bytes to rewrite any gap)", startOffset, remoteStat.Size()-startOffset))
-						} else {
-							logger.Error(fmt.Sprintf("Failed to seek local file: %v", errLSeek))
-							_ = rf.Close()
-						}
-					} else {
-						logger.Error(fmt.Sprintf("Failed to seek remote file: %v", errSeek))
-						_ = rf.Close()
-					}
-				}
-				// Without a usable resume, remoteFile stays nil and is
-				// Created (truncated) below.
-			} else {
+	// Resume only from a checkpoint: the offset up to which an earlier attempt
+	// had every write acknowledged. Past it, concurrent writes may have left a
+	// gap, so those bytes are always sent again.
+	checkpoint := s.readCheckpoint(tempRemotePath)
+	if remoteStat, statErr := s.sftpClient.Stat(tempRemotePath); statErr == nil {
+		if checkpoint > 0 && checkpoint <= remoteStat.Size() && checkpoint < localStat.Size() {
+			logger.Info(fmt.Sprintf("Partial file found (%d bytes, %d confirmed). Attempting to resume...", remoteStat.Size(), checkpoint))
+			if rf, errOpen := s.sftpClient.OpenFile(tempRemotePath, os.O_RDWR); errOpen != nil {
 				logger.Error(fmt.Sprintf("Failed to open remote file for resume: %v", errOpen))
+			} else if !prefixMatches(rf, localFile, checkpoint) {
+				logger.Warn(fmt.Sprintf("Partial file content mismatch for %s, restarting from zero.", tempRemotePath))
+				_ = rf.Close()
+			} else if _, errSeek := rf.Seek(checkpoint, io.SeekStart); errSeek != nil {
+				logger.Error(fmt.Sprintf("Failed to seek remote file: %v", errSeek))
+				_ = rf.Close()
+			} else if _, errLSeek := localFile.Seek(checkpoint, io.SeekStart); errLSeek != nil {
+				logger.Error(fmt.Sprintf("Failed to seek local file: %v", errLSeek))
+				_ = rf.Close()
+			} else {
+				remoteFile = rf
+				startOffset = checkpoint
+				logger.Info(fmt.Sprintf("Verified prefix matches. Resuming from checkpoint %d", startOffset))
 			}
-		} else if remoteStat.Size() >= localStat.Size() {
-			logger.Info(fmt.Sprintf("Existing partial file is larger than or equal to local file (%d >= %d), restarting.", remoteStat.Size(), localStat.Size()))
+		} else {
+			logger.Info(fmt.Sprintf("Partial file %s has no usable checkpoint, restarting from zero.", tempRemotePath))
 		}
 	}
 
 	if remoteFile == nil {
+		// The prefix check may have moved the local cursor.
+		if _, err := localFile.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("failed to rewind local file: %v", err)
+		}
+		// Drop a stale checkpoint before rewriting: it must never describe
+		// bytes of this new attempt.
+		if checkpoint > 0 {
+			if err := s.sftpClient.Remove(tempRemotePath + checkpointSuffix); err != nil {
+				return fmt.Errorf("failed to remove stale checkpoint: %v", err)
+			}
+		}
 		remoteFile, err = s.sftpClient.Create(tempRemotePath)
 		if err != nil {
 			return fmt.Errorf("failed to create temp remote file: %v", err)
@@ -741,9 +715,6 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 		s.FileSizeCallback(localStat.Size())
 	}
 
-	// Always wrap reader with progress tracker. This correctly updates progress
-	// sequentially as pkg/sftp chunks payload to its connection pool
-	targetReader = &progressReader{ctx: ctx, r: targetReader, callback: s.ProgressCallback, total: startOffset, size: localStat.Size()}
 	if s.ProgressCallback != nil && startOffset > 0 {
 		s.ProgressCallback(startOffset)
 	}
@@ -757,14 +728,31 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 		go s.startLatencySampler(samplerCtx)
 	}
 
-	// Use ReadFrom if available (provided by pkg/sftp.File for concurrent writes)
-	if rf, ok := targetWriter.(io.ReaderFrom); ok {
-		_, err = rf.ReadFrom(targetReader)
-	} else {
-		_, err = io.Copy(targetWriter, targetReader)
-	}
-	if err != nil {
-		return fmt.Errorf("failed to copy file: %v", err)
+	// Send in segments. ReadFrom returns only once every write of a segment
+	// is acknowledged, so the segment end is a safe resume checkpoint.
+	for offset := startOffset; offset < localStat.Size(); {
+		n := min(checkpointEvery, localStat.Size()-offset)
+		segment := &progressReader{ctx: ctx, r: io.LimitReader(targetReader, n), callback: s.ProgressCallback, total: offset, size: n}
+		var written int64
+		// ReadFrom (pkg/sftp.File) pipelines the segment's writes concurrently.
+		if rf, ok := targetWriter.(io.ReaderFrom); ok {
+			written, err = rf.ReadFrom(segment)
+		} else {
+			written, err = io.Copy(targetWriter, segment)
+		}
+		if err == nil && written != n {
+			err = fmt.Errorf("local file changed during upload: wrote %d of %d bytes", written, n)
+		}
+		if err != nil {
+			return fmt.Errorf("failed to copy file: %v", err)
+		}
+		offset += n
+		if offset < localStat.Size() {
+			if cerr := s.writeCheckpoint(tempRemotePath, offset); cerr != nil {
+				// Only resume suffers: it restarts from the last good checkpoint.
+				logger.Warn(fmt.Sprintf("Could not record resume checkpoint for %s: %v", tempRemotePath, cerr))
+			}
+		}
 	}
 
 	duration := time.Since(startTime)
@@ -779,7 +767,7 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 	}
 
 	// Verify the temp file
-	remoteStat, err = s.sftpClient.Stat(tempRemotePath)
+	remoteStat, err := s.sftpClient.Stat(tempRemotePath)
 	if err != nil {
 		return fmt.Errorf("failed to stat temp remote file for verification: %v", err)
 	}
@@ -801,6 +789,7 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 		return fmt.Errorf("failed to rename temp file to final destination: %v", err)
 	}
 	logger.Info(fmt.Sprintf("Successfully moved temp file to final destination: %s", fileName))
+	_ = s.sftpClient.Remove(tempRemotePath + checkpointSuffix) // best effort; absent for one-segment files
 
 	// Windows requires file to be closed before deletion
 	_ = localFile.Close()
@@ -815,6 +804,56 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 	}
 
 	return nil
+}
+
+// prefixMatches compares the first MiB (or less) of the remote partial with
+// the local file, guarding against resuming onto a different file's partial.
+func prefixMatches(remote io.Reader, local io.ReadSeeker, n int64) bool {
+	n = min(n, 1024*1024)
+	remotePrefix := make([]byte, n)
+	if _, err := io.ReadFull(remote, remotePrefix); err != nil {
+		return false
+	}
+	if _, err := local.Seek(0, io.SeekStart); err != nil {
+		return false
+	}
+	localPrefix := make([]byte, n)
+	if _, err := io.ReadFull(local, localPrefix); err != nil {
+		return false
+	}
+	return bytes.Equal(remotePrefix, localPrefix)
+}
+
+// writeCheckpoint records that every byte of partial below n is written.
+func (s *SFTPClient) writeCheckpoint(partial string, n int64) error {
+	f, err := s.sftpClient.Create(partial + checkpointSuffix)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write([]byte(strconv.FormatInt(n, 10)))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// readCheckpoint returns the recorded safe resume offset, or 0 when there is
+// none or it cannot be read.
+func (s *SFTPClient) readCheckpoint(partial string) int64 {
+	f, err := s.sftpClient.OpenFile(partial+checkpointSuffix, os.O_RDONLY)
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, 32))
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
 }
 
 func (s *SFTPClient) startLatencySampler(ctx context.Context) {

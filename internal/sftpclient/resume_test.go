@@ -5,33 +5,36 @@ import (
 	"crypto/rand"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
-// A transfer killed mid-way (crash, or a trim that never ran) can leave a gap
-// in the partial file: with concurrent writes a later write lands after an
-// earlier one is lost. Such a gap lies within the last write window, past the
-// 1 MiB prefix that resume compares. Resuming must still produce exact bytes.
-func TestResumeRewritesGapInPartialFile(t *testing.T) {
-	localDir := t.TempDir()
-	remoteDir := t.TempDir()
+const mib = 1024 * 1024
 
-	const mib = 1024 * 1024
-	payload := make([]byte, 12*mib+77)
+// resumeCase writes a random local file plus an optional remote partial
+// (derived from the payload) and checkpoint, uploads through the real
+// in-process SFTP server, and checks the result byte for byte.
+func resumeCase(t *testing.T, size int, partial func(payload []byte) []byte, checkpoint int64) {
+	t.Helper()
+	localDir, remoteDir := t.TempDir(), t.TempDir()
+	payload := make([]byte, size)
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
 	}
-	srcPath := filepath.Join(localDir, "payload.bin")
-	if err := os.WriteFile(srcPath, payload, 0600); err != nil {
+	src := filepath.Join(localDir, "payload.bin")
+	if err := os.WriteFile(src, payload, 0600); err != nil {
 		t.Fatal(err)
 	}
-
-	// 10 MiB partial whose bytes 7-8 MiB were never written. The default
-	// write window is 4 MiB, so the gap sits inside it.
-	partial := append([]byte(nil), payload[:10*mib]...)
-	clear(partial[7*mib : 8*mib])
-	if err := os.WriteFile(filepath.Join(remoteDir, "payload.bin"+PartialSuffix), partial, 0600); err != nil {
-		t.Fatal(err)
+	dst := filepath.Join(remoteDir, "payload.bin")
+	if partial != nil {
+		if err := os.WriteFile(dst+PartialSuffix, partial(payload), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if checkpoint > 0 {
+		if err := os.WriteFile(dst+PartialSuffix+checkpointSuffix, []byte(strconv.FormatInt(checkpoint, 10)), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	port, cleanup := startMockSFTPServer(t, "user1", "pass1", remoteDir)
@@ -44,11 +47,75 @@ func TestResumeRewritesGapInPartialFile(t *testing.T) {
 		t.Fatalf("connect: %v", err)
 	}
 	defer client.Close()
-
-	if err := client.UploadFile(context.Background(), srcPath); err != nil {
+	if err := client.UploadFile(context.Background(), src); err != nil {
 		t.Fatalf("upload: %v", err)
 	}
-	if got, want := sha256File(t, filepath.Join(remoteDir, "payload.bin")), sha256File(t, srcPath); got != want {
-		t.Fatalf("resumed upload is corrupt:\n got %s\nwant %s", got, want)
+	if got, want := sha256File(t, dst), sha256File(t, src); got != want {
+		t.Fatalf("uploaded file is corrupt:\n got %s\nwant %s", got, want)
+	}
+	for _, leftover := range []string{dst + PartialSuffix, dst + PartialSuffix + checkpointSuffix} {
+		if _, err := os.Stat(leftover); err == nil {
+			t.Errorf("%s left behind", filepath.Base(leftover))
+		}
+	}
+}
+
+// withGap returns the first n bytes of payload with [from, to) zeroed, like a
+// partial file whose concurrent writes were cut off with one write lost.
+func withGap(n, from, to int) func([]byte) []byte {
+	return func(payload []byte) []byte {
+		p := append([]byte(nil), payload[:n]...)
+		clear(p[from:to])
+		return p
+	}
+}
+
+// A gap past the checkpoint (where unacknowledged writes were in flight) must
+// be rewritten, however far from the end it is.
+func TestResumeRewritesPastCheckpoint(t *testing.T) {
+	resumeCase(t, 12*mib+77, withGap(10*mib, 3*mib, 4*mib), 2*mib)
+}
+
+// Without a checkpoint nothing in the partial is trusted, even if its prefix
+// matches.
+func TestResumeWithoutCheckpointRestarts(t *testing.T) {
+	resumeCase(t, 12*mib+77, withGap(10*mib, 7*mib, 8*mib), 0)
+}
+
+// A partial from another file is detected by its prefix; the restart must
+// rewind the local file the prefix check has read from.
+func TestResumeMismatchRestartsFromZero(t *testing.T) {
+	other := func(payload []byte) []byte {
+		p := make([]byte, 3*mib)
+		_, _ = rand.Read(p)
+		return p
+	}
+	resumeCase(t, 5*mib+3, other, 2*mib)
+}
+
+// A checkpoint beyond the partial's size is not trusted.
+func TestResumeIgnoresCheckpointPastPartial(t *testing.T) {
+	resumeCase(t, 5*mib, withGap(2*mib, 0, 0), 4*mib)
+}
+
+// Multi-segment uploads write checkpoints along the way and clean them up.
+func TestSegmentedUploadIsExact(t *testing.T) {
+	old := checkpointEvery
+	checkpointEvery = 1 * mib
+	t.Cleanup(func() { checkpointEvery = old })
+	resumeCase(t, 5*mib+123, nil, 0)
+}
+
+func TestIsReservedName(t *testing.T) {
+	for name, want := range map[string]bool{
+		"clip.mp4":                     false,
+		"clip" + PartialSuffix:         true,
+		"clip" + PartialSuffix + ".ok": true,
+		"dir/clip" + PartialSuffix:     true,
+		"dir" + PartialSuffix + "/a":   false,
+	} {
+		if got := IsReservedName(name); got != want {
+			t.Errorf("IsReservedName(%q) = %v, want %v", name, got, want)
+		}
 	}
 }
