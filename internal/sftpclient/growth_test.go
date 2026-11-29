@@ -2,17 +2,19 @@ package sftpclient
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-// growingFile reports a larger size from its second Stat on, like a source
+// growingFile reports a larger size from its growAt-th Stat on, like a source
 // that is still being written while it uploads.
 type growingFile struct {
 	*os.File
-	stats int
+	stats  int
+	growAt int // the first Stat call (1-based) that sees the larger size
 }
 
 type grownInfo struct{ os.FileInfo }
@@ -22,7 +24,7 @@ func (g grownInfo) Size() int64 { return g.FileInfo.Size() + 1 }
 func (g *growingFile) Stat() (os.FileInfo, error) {
 	g.stats++
 	fi, err := g.File.Stat()
-	if err != nil || g.stats == 1 {
+	if err != nil || g.stats < g.growAt {
 		return fi, err
 	}
 	return grownInfo{fi}, nil
@@ -41,7 +43,7 @@ func TestUploadRejectsSourceChangedDuringTransfer(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		return &growingFile{File: f}, nil
+		return &growingFile{File: f, growAt: 2}, nil
 	}
 	t.Cleanup(func() { osOpen = oldOpen })
 
@@ -58,5 +60,72 @@ func TestUploadRejectsSourceChangedDuringTransfer(t *testing.T) {
 	}
 	if _, err := os.Stat(src); err != nil {
 		t.Fatalf("source was deleted: %v", err)
+	}
+}
+
+// If the checkpoint cannot be read (a transient error, not "missing"), the
+// partial might belong to someone else, so it must not be truncated.
+func TestUnknownCheckpointDoesNotTruncatePartial(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "clip")
+	if err := os.WriteFile(src, []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	created := false
+	client := &SFTPClient{
+		RemoteDir: "/upload", Overwrite: true,
+		sftpClient: &mockSFTPClient{
+			partialPresent: true,
+			statFunc: func(p string) (os.FileInfo, error) {
+				if strings.HasSuffix(p, PartialSuffix) {
+					return &mockFileInfo{size: 2}, nil
+				}
+				return nil, os.ErrNotExist
+			},
+			openFileFunc: func(string, int) (SFTPFile, error) { return nil, errors.New("connection timed out") },
+			createFunc: func(p string) (SFTPFile, error) {
+				if strings.HasSuffix(p, PartialSuffix) {
+					created = true
+				}
+				return &mockSFTPFile{}, nil
+			},
+		},
+	}
+	if err := client.UploadFile(context.Background(), src); err == nil {
+		t.Fatal("upload went ahead without knowing whether the partial is its own")
+	}
+	if created {
+		t.Fatal("partial was truncated")
+	}
+}
+
+// A source that changes after the pre-publish check but before deletion is
+// published (the server has a complete copy of what was read) but kept.
+func TestDeleteAfterVerifyKeepsSourceChangedAfterPublish(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "late.log")
+	if err := os.WriteFile(src, []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldOpen := osOpen
+	osOpen = func(name string) (File, error) {
+		f, err := os.Open(filepath.Clean(name))
+		if err != nil {
+			return nil, err
+		}
+		return &growingFile{File: f, growAt: 3}, nil // start, pre-publish: unchanged; pre-delete: grown
+	}
+	t.Cleanup(func() { osOpen = oldOpen })
+
+	client := &SFTPClient{
+		RemoteDir: "/upload", Overwrite: true, DeleteAfterVerify: true,
+		sftpClient: &mockSFTPClient{
+			statFunc:   func(string) (os.FileInfo, error) { return &mockFileInfo{size: 3}, nil },
+			createFunc: func(string) (SFTPFile, error) { return &mockSFTPFile{}, nil },
+		},
+	}
+	if err := client.UploadFile(context.Background(), src); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	if _, err := os.Stat(src); err != nil {
+		t.Fatalf("source changed after publish was deleted: %v", err)
 	}
 }

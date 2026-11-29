@@ -638,6 +638,10 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 	}
 	if statErr == nil {
 		switch {
+		case cpState == checkpointUnknown:
+			// Could not tell whether a checkpoint exists, so ownership of
+			// the partial is unknown; a retry will look again.
+			return fmt.Errorf("could not read the checkpoint of %s; will retry", path.Base(tempRemotePath))
 		case cpState == checkpointMissing:
 			// Not a partial this app created (it always writes the checkpoint
 			// first), e.g. a finished file uploaded under that name by an
@@ -814,11 +818,22 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 	logger.Info(fmt.Sprintf("Successfully moved temp file to final destination: %s", fileName))
 	_ = s.sftpClient.Remove(tempRemotePath + checkpointSuffix) // best effort; absent for one-segment files
 
+	// Re-check right before deleting: a source written to after the copy
+	// has bytes the server does not, so it is kept.
+	// shortcut: a write in the instant between this check and the delete is
+	// not caught; closing that needs a portable exclusive file lock.
+	unchanged := false
+	if after, err := localFile.Stat(); err == nil {
+		unchanged = after.Size() == localStat.Size() && after.ModTime().Equal(localStat.ModTime())
+	}
+
 	// Windows requires file to be closed before deletion
 	_ = localFile.Close()
 	closed = true
 
-	if s.DeleteAfterVerify {
+	if s.DeleteAfterVerify && !unchanged {
+		logger.Warn(fmt.Sprintf("Local file %s changed after upload; not deleting it", localPath))
+	} else if s.DeleteAfterVerify {
 		if err := src.remove(); err != nil {
 			logger.Error(fmt.Sprintf("Failed to delete local file %s: %v", localPath, err))
 		} else {
@@ -878,7 +893,8 @@ type checkpointState int
 
 const (
 	checkpointMissing    checkpointState = iota // confirmed absent
-	checkpointUnreadable                        // present or unknown, but unusable
+	checkpointUnknown                           // could not be opened or read
+	checkpointCorrupt                           // exists (so the partial is ours) but unparsable
 	checkpointValid
 )
 
@@ -891,15 +907,15 @@ func (s *SFTPClient) readCheckpoint(partial string) (checkpointInfo, checkpointS
 		if isNotExist(err) {
 			return cp, checkpointMissing
 		}
-		return cp, checkpointUnreadable
+		return cp, checkpointUnknown
 	}
 	defer func() { _ = f.Close() }()
 	b, err := io.ReadAll(io.LimitReader(f, 96))
 	if err != nil {
-		return cp, checkpointUnreadable
+		return cp, checkpointUnknown
 	}
 	if _, err := fmt.Sscan(string(b), &cp.offset, &cp.source.size, &cp.source.mtime); err != nil || cp.offset < 0 {
-		return checkpointInfo{}, checkpointUnreadable
+		return checkpointInfo{}, checkpointCorrupt
 	}
 	return cp, checkpointValid
 }

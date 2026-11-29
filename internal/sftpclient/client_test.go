@@ -106,12 +106,20 @@ type mockSFTPClient struct {
 	renameErr    error
 	closeErr     error
 	files        map[string]*mockSFTPFile
+	// Checkpoints are modelled minimally (their behaviour is tested against
+	// the real in-process server in resume_test.go): which ones exist, so a
+	// partial only "exists" once an upload has claimed it, unless
+	// partialPresent says a partial is already on the server.
+	checkpoints    map[string]bool
+	partialPresent bool
 }
 
 func (m *mockSFTPClient) Create(path string) (SFTPFile, error) {
-	// Checkpoint files are exercised against the real in-process server
-	// (resume_test.go); mocks model only the data file.
 	if strings.HasSuffix(path, checkpointSuffix) {
+		if m.checkpoints == nil {
+			m.checkpoints = make(map[string]bool)
+		}
+		m.checkpoints[path] = true
 		return &mockSFTPFile{}, nil
 	}
 	if m.createFunc != nil {
@@ -120,6 +128,12 @@ func (m *mockSFTPClient) Create(path string) (SFTPFile, error) {
 	return nil, fmt.Errorf("create not implemented")
 }
 func (m *mockSFTPClient) OpenFile(path string, flags int) (SFTPFile, error) {
+	if strings.HasSuffix(path, checkpointSuffix) && m.openFileFunc == nil {
+		if m.checkpoints[path] {
+			return &mockSFTPFile{}, nil // content is not modelled: reads as corrupt
+		}
+		return nil, os.ErrNotExist
+	}
 	if m.openFileFunc != nil {
 		return m.openFileFunc(path, flags)
 	}
@@ -129,6 +143,9 @@ func (m *mockSFTPClient) OpenFile(path string, flags int) (SFTPFile, error) {
 	return nil, fmt.Errorf("openfile: file not found in mock: %s", path)
 }
 func (m *mockSFTPClient) Stat(path string) (os.FileInfo, error) {
+	if strings.HasSuffix(path, PartialSuffix) && !m.partialPresent && !m.checkpoints[path+checkpointSuffix] {
+		return nil, os.ErrNotExist
+	}
 	if m.statFunc != nil {
 		return m.statFunc(path)
 	}
@@ -144,7 +161,10 @@ func (m *mockSFTPClient) ReadDir(p string) ([]os.FileInfo, error) {
 	return []os.FileInfo{}, nil
 }
 func (m *mockSFTPClient) Mkdir(path string) error              { return m.mkdirErr }
-func (m *mockSFTPClient) Remove(path string) error             { return m.removeErr }
+func (m *mockSFTPClient) Remove(path string) error {
+	delete(m.checkpoints, path)
+	return m.removeErr
+}
 func (m *mockSFTPClient) Rename(oldpath, newpath string) error { return m.renameErr }
 func (m *mockSFTPClient) Close() error                         { return m.closeErr }
 
