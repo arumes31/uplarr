@@ -243,10 +243,13 @@ document.addEventListener('DOMContentLoaded', () => {
         const parts = cleanPath.split(/[\\/]/);
         let accumulated = '';
         parts.forEach((part, idx) => {
-            const separator = document.createElement('span');
-            separator.className = 'breadcrumb-separator';
-            separator.textContent = '/';
-            container.appendChild(separator);
+            // The root segment already renders "/"; a separator before the first part showed "//dir".
+            if (idx > 0) {
+                const separator = document.createElement('span');
+                separator.className = 'breadcrumb-separator';
+                separator.textContent = '/';
+                container.appendChild(separator);
+            }
 
             accumulated += (idx === 0 ? part : '/' + part);
             const currentAcc = accumulated; // closure for the click handler
@@ -1393,7 +1396,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (tasks.length === 0) {
                 const row = document.createElement('tr');
                 const td = document.createElement('td');
-                td.colSpan = 6;
+                td.colSpan = 7;
                 td.className = 'empty-msg';
                 td.textContent = 'Queue is empty. Select files to start transferring.';
                 row.appendChild(td);
@@ -1475,6 +1478,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 
                 const tdCreated = document.createElement('td');
                 tdCreated.textContent = new Date(task.created_at).toLocaleTimeString();
+                tdCreated.className = 'col-created';
                 
                 const tdActions = document.createElement('td');
                 tdActions.className = 'col-actions';
@@ -1692,6 +1696,9 @@ document.addEventListener('DOMContentLoaded', () => {
             if (res.ok) {
                 showStatus("Tasks added to background queue", "success");
                 queuedFiles.clear();
+                // Untick the boxes too, or the next click would queue every file.
+                fileListBody.querySelectorAll('.file-checkbox').forEach(cb => { cb.checked = false; });
+                if (selectAllCheckbox) selectAllCheckbox.checked = false;
                 updateUploadButtonText();
                 updateSelectionBar();
                 fetchQueue();
