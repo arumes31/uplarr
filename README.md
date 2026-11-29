@@ -39,7 +39,7 @@
 - 📉 **Compact View Mode**: Toggleable high-density interface for managing large file structures with horizontal layout optimization.
 - 📡 **Real-time SSE Logs**: Integrated Server-Sent Events (SSE) provide live terminal-style feedback for all operations.
 - 🔐 **Encrypted Storage**: Settings saved in the browser are AES-GCM encrypted with secure master-key management, and SFTP passwords in the server-side queue state are AES-GCM encrypted at rest.
-- 🐳 **Multi-arch Images**: `amd64` and `arm64` images on the GitHub Container Registry, built and scanned in CI.
+- 🐳 **Multi-arch Images**: `amd64` and `arm64` images on the GitHub Container Registry.
 
 ---
 
@@ -225,7 +225,7 @@ go test -coverprofile=coverage.out ./...
 go tool cover -html=coverage.out
 ```
 
-CI runs the suite with the race detector on every pull request and uploads coverage to Codecov.
+CI runs the suite with the race detector on code changes to `main` and uploads coverage to Codecov.
 
 ---
 
