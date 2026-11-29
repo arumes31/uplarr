@@ -368,12 +368,6 @@ func TestSFTPClientConnect_MockErrors(t *testing.T) {
 		t.Errorf("Expected no auth methods error, got %v", err)
 	}
 
-	// 4. KnownHostsPath error
-	clientKH := &SFTPClient{User: "u", Host: "h", Port: "p", KnownHostsPath: "invalid", Password: "p"}
-	if err := clientKH.Connect(); err == nil || !strings.Contains(err.Error(), "failed to load known hosts") {
-		t.Errorf("Expected known hosts error, got %v", err)
-	}
-
 	// 5. ssh.Dial error
 	clientDial := &SFTPClient{Host: "invalid", Port: "22", User: "u", Password: "p", SkipHostKeyVerification: true}
 	if err := clientDial.Connect(); err == nil {
@@ -560,10 +554,10 @@ func TestSFTPClient_RateLimiting(t *testing.T) {
 
 	// Test Fixed Rate Limit: 10KB/s. 60KB should take ~6s.
 	client := &SFTPClient{
-		RemoteDir:     "/upload",
-		sftpClient:    mockC,
-		RateLimitKBps: 10,
-		Overwrite:     true,
+		RemoteDir:  "/upload",
+		sftpClient: mockC,
+		Limiter:    NewLimiter(10*1024, 16*1024, 10240, 0),
+		Overwrite:  true,
 	}
 
 	start := time.Now()
@@ -580,6 +574,7 @@ func TestSFTPClient_RateLimiting(t *testing.T) {
 		RemoteDir:    "/upload",
 		sftpClient:   mockC,
 		MaxLatencyMs: 10,
+		Limiter:      NewLimiter(100*1024*1024, 10*1024*1024, 10240, 10*time.Millisecond),
 		Overwrite:    true,
 	}
 
@@ -701,7 +696,7 @@ func TestThrottledReader_LargeRead(t *testing.T) {
 func TestSFTPClient_ConnectFailuresExhaustive(t *testing.T) {
 	client := &SFTPClient{
 		Host: "localhost", Port: "22", User: "u",
-		KeyPath: "invalid", KnownHostsPath: "invalid",
+		KeyPath: "invalid",
 	}
 
 	oldRead := readKeyFile
@@ -716,7 +711,6 @@ func TestSFTPClient_ConnectFailuresExhaustive(t *testing.T) {
 		t.Error("Expected error for knownhosts.New")
 	}
 
-	client.KnownHostsPath = ""
 	client.SkipHostKeyVerification = true
 	client.Password = "p"
 	if err := client.Connect(); err == nil {

@@ -20,7 +20,6 @@ import (
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/knownhosts"
 	"golang.org/x/time/rate"
 )
 
@@ -246,25 +245,31 @@ type SFTPClient struct {
 	RemoteDir               string
 	DeleteAfterVerify       bool
 	Overwrite               bool
-	KnownHostsPath          string
 	SkipHostKeyVerification bool
-	RateLimitKBps           int
-	MaxLatencyMs            int
-	MinLimitKBps            int
-	ProgressCallback        func(bytesWritten int64)
-	FileSizeCallback        func(totalBytes int64)
-	Limiter                 *Limiter
-	sshClient               *ssh.Client
-	sftpClient              SFTPClientInterface
+	// MaxLatencyMs > 0 turns on the latency sampler that drives Limiter.
+	MaxLatencyMs     int
+	ProgressCallback func(bytesWritten int64)
+	FileSizeCallback func(totalBytes int64)
+	Limiter          *Limiter
+	sshClient        *ssh.Client
+	sftpClient       SFTPClientInterface
 }
 
+// progressReader is the outermost reader handed to pkg/sftp. It stops the
+// transfer once ctx is cancelled, reports progress, and exposes Size so
+// pkg/sftp can size its concurrent write window.
 type progressReader struct {
+	ctx      context.Context
 	r        io.Reader
 	callback func(bytesWritten int64)
 	total    int64
+	size     int64
 }
 
 func (pr *progressReader) Read(p []byte) (int, error) {
+	if err := pr.ctx.Err(); err != nil {
+		return 0, err
+	}
 	n, err := pr.r.Read(p)
 	if n > 0 {
 		pr.total += int64(n)
@@ -275,24 +280,7 @@ func (pr *progressReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (pr *progressReader) Stat() (os.FileInfo, error) {
-	if s, ok := pr.r.(interface{ Stat() (os.FileInfo, error) }); ok {
-		return s.Stat()
-	}
-	return nil, fmt.Errorf("underlying reader does not support Stat")
-}
-
-func (pr *progressReader) Size() int64 {
-	if s, ok := pr.r.(interface{ Size() int64 }); ok {
-		return s.Size()
-	}
-	if s, ok := pr.r.(interface{ Stat() (os.FileInfo, error) }); ok {
-		if info, err := s.Stat(); err == nil {
-			return info.Size()
-		}
-	}
-	return 0
-}
+func (pr *progressReader) Size() int64 { return pr.size }
 
 type throttledReader struct {
 	ctx     context.Context
@@ -320,58 +308,6 @@ func (tr *throttledReader) Read(p []byte) (n int, err error) {
 		}
 	}
 	return n, err
-}
-
-func (tr *throttledReader) Stat() (os.FileInfo, error) {
-	if s, ok := tr.r.(interface{ Stat() (os.FileInfo, error) }); ok {
-		return s.Stat()
-	}
-	return nil, fmt.Errorf("underlying reader does not support Stat")
-}
-
-func (tr *throttledReader) Size() int64 {
-	if s, ok := tr.r.(interface{ Size() int64 }); ok {
-		return s.Size()
-	}
-	if s, ok := tr.r.(interface{ Stat() (os.FileInfo, error) }); ok {
-		if info, err := s.Stat(); err == nil {
-			return info.Size()
-		}
-	}
-	return 0
-}
-
-type contextReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (cr *contextReader) Read(p []byte) (int, error) {
-	select {
-	case <-cr.ctx.Done():
-		return 0, cr.ctx.Err()
-	default:
-		return cr.r.Read(p)
-	}
-}
-
-func (cr *contextReader) Stat() (os.FileInfo, error) {
-	if s, ok := cr.r.(interface{ Stat() (os.FileInfo, error) }); ok {
-		return s.Stat()
-	}
-	return nil, fmt.Errorf("underlying reader does not support Stat")
-}
-
-func (cr *contextReader) Size() int64 {
-	if s, ok := cr.r.(interface{ Size() int64 }); ok {
-		return s.Size()
-	}
-	if s, ok := cr.r.(interface{ Stat() (os.FileInfo, error) }); ok {
-		if info, err := s.Stat(); err == nil {
-			return info.Size()
-		}
-	}
-	return 0
 }
 
 var sshParsePrivateKey = ssh.ParsePrivateKey
@@ -404,13 +340,7 @@ func (s *SFTPClient) Connect() error {
 	}
 
 	var hostKeyCallback ssh.HostKeyCallback
-	if s.KnownHostsPath != "" {
-		cb, err := knownhosts.New(s.KnownHostsPath)
-		if err != nil {
-			return fmt.Errorf("failed to load known hosts: %v", err)
-		}
-		hostKeyCallback = cb
-	} else if s.SkipHostKeyVerification {
+	if s.SkipHostKeyVerification {
 		hostKeyCallback = ssh.InsecureIgnoreHostKey() // #nosec G106
 	} else if path, tofu, _ := hostSecuritySettings(); path != "" {
 		hostKeyCallback = tofuHostKeyCallback(path, tofu)
@@ -467,10 +397,6 @@ func (s *SFTPClient) Close() {
 	}
 }
 
-func (s *SFTPClient) GetRemoteDir() string {
-	return s.RemoteDir
-}
-
 // retryDelay returns the exponential backoff with ±25% jitter after the given
 // failed attempt. The base delay is doubled step by step and stops at the cap,
 // so large attempt counts cannot overflow the duration.
@@ -486,10 +412,6 @@ func retryDelay(attempt int) time.Duration {
 	}
 	jitter := time.Duration(rand.Int63n(int64(delay)/2)) - delay/4 // #nosec G404
 	return delay + jitter
-}
-
-func (s *SFTPClient) UploadFileWithRetry(ctx context.Context, localPath string, maxRetries int) error {
-	return s.uploadWithRetry(ctx, pathSource(localPath), maxRetries)
 }
 
 // UploadRootFileWithRetry uploads name, resolved inside root, with retries.
@@ -613,26 +535,12 @@ type File interface {
 	Stat() (os.FileInfo, error)
 }
 
-var osOpen = func(name string) (File, error) {
-	return os.Open(filepath.Clean(name)) // #nosec G304
-}
-
-var osRemove = os.Remove
-
 // localSource describes how an upload opens, and optionally deletes, the
 // local file. path is used for logging and to derive the remote file name.
 type localSource struct {
 	path   string
 	open   func() (File, error)
 	remove func() error
-}
-
-func pathSource(localPath string) localSource {
-	return localSource{
-		path:   localPath,
-		open:   func() (File, error) { return osOpen(localPath) },
-		remove: func() error { return osRemove(localPath) },
-	}
 }
 
 func rootSource(root *os.Root, name string) localSource {
@@ -647,10 +555,6 @@ func rootSource(root *os.Root, name string) localSource {
 		},
 		remove: func() error { return root.Remove(name) },
 	}
-}
-
-func (s *SFTPClient) UploadFile(ctx context.Context, localPath string) error {
-	return s.upload(ctx, pathSource(localPath))
 }
 
 func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
@@ -794,24 +698,6 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 		}
 	}()
 
-	// Setup throttling and latency tracking
-	if s.Limiter == nil && (s.RateLimitKBps > 0 || s.MaxLatencyMs > 0) {
-		limit := rate.Limit(s.RateLimitKBps * 1024)
-		if limit == 0 && s.MaxLatencyMs > 0 {
-			limit = rate.Limit(100 * 1024 * 1024)
-		}
-
-		minLimit := rate.Limit(s.MinLimitKBps * 1024)
-		if minLimit == 0 {
-			minLimit = 10240 // Default 10 KB/s floor
-		}
-
-		burst := 16 * 1024
-		if int(limit)/10 > burst {
-			burst = int(limit) / 10
-		}
-		s.Limiter = NewLimiter(limit, rate.Limit(burst), minLimit, time.Duration(s.MaxLatencyMs)*time.Millisecond)
-	}
 	var targetWriter io.Writer = remoteFile
 	var targetReader io.Reader = localFile
 
@@ -824,9 +710,6 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 		}
 	}
 
-	// Always wrap reader with context cancellation to abort fast on timeouts
-	targetReader = &contextReader{ctx: ctx, r: targetReader}
-
 	// Report total file size before upload begins
 	if s.FileSizeCallback != nil {
 		s.FileSizeCallback(localStat.Size())
@@ -834,7 +717,7 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 
 	// Always wrap reader with progress tracker. This correctly updates progress
 	// sequentially as pkg/sftp chunks payload to its connection pool
-	targetReader = &progressReader{r: targetReader, callback: s.ProgressCallback, total: startOffset}
+	targetReader = &progressReader{ctx: ctx, r: targetReader, callback: s.ProgressCallback, total: startOffset, size: localStat.Size()}
 	if s.ProgressCallback != nil && startOffset > 0 {
 		s.ProgressCallback(startOffset)
 	}

@@ -78,7 +78,7 @@ func TestQueueManager(t *testing.T) {
 	defer qm.Shutdown()
 
 	// Test AddTask
-	qm.AddTask("test1.txt", models.UploadRequest{})
+	_ = qm.AddTask("test1.txt", models.UploadRequest{})
 	tasks := qm.GetTasks()
 	if len(tasks) != 1 {
 		t.Fatalf("Expected 1 task, got %d", len(tasks))
@@ -97,13 +97,14 @@ func TestQueueManager_ShutdownInterruptsStalledSFTPIO(t *testing.T) {
 		unblocked: make(chan struct{}),
 	}
 	t.Cleanup(client.Close)
+	t.Cleanup(queue.SetShutdownGrace(100 * time.Millisecond))
 
 	oldNewClient := queue.NewClient
 	queue.NewClient = func(models.UploadRequest) queue.ClientInterface { return client }
 	t.Cleanup(func() { queue.NewClient = oldNewClient })
 
 	qm := queue.NewQueueManager(localDir, configDir)
-	qm.AddTask("stalled.txt", models.UploadRequest{})
+	_ = qm.AddTask("stalled.txt", models.UploadRequest{})
 
 	select {
 	case <-client.started:
@@ -164,13 +165,13 @@ func TestQueueManager_Control(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(localDir, "task1.txt"), []byte("data"), 0644); err != nil {
 		t.Fatalf("Failed to write fixture task1.txt: %v", err)
 	}
-	qm.AddTask("task1.txt", models.UploadRequest{})
+	_ = qm.AddTask("task1.txt", models.UploadRequest{})
 
 	// Add second task - will stay Pending
-	qm.AddTask("task2.txt", models.UploadRequest{})
+	_ = qm.AddTask("task2.txt", models.UploadRequest{})
 
 	// Add third task - will stay Pending
-	qm.AddTask("task3.txt", models.UploadRequest{})
+	_ = qm.AddTask("task3.txt", models.UploadRequest{})
 
 	waitForTaskStatus(t, qm, func(tasks []*models.Task) bool {
 		for _, task := range tasks {
@@ -260,50 +261,6 @@ func TestQueueManager_Control(t *testing.T) {
 	qm.Shutdown()
 }
 
-func TestQueueManager_ProcessNext_FilepathAbsErrors(t *testing.T) {
-	localDir, err := os.MkdirTemp("", "qm_abs_local")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(localDir) })
-
-	configDir, err := os.MkdirTemp("", "qm_abs_config")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(configDir) })
-
-	oldAbs := queue.FilepathAbs
-	defer func() { queue.FilepathAbs = oldAbs }()
-
-	qm := queue.NewQueueManager(localDir, configDir)
-
-	// Test first FilepathAbs error
-	queue.FilepathAbs = func(path string) (string, error) {
-		return "", os.ErrPermission
-	}
-	qm.AddTask("any.txt", models.UploadRequest{})
-	waitForTaskStatus(t, qm, func(tasks []*models.Task) bool {
-		return len(tasks) == 1 && tasks[0].Status == models.TaskFailed
-	}, 2*time.Second)
-
-	// Test second FilepathAbs error
-	callCount := 0
-	queue.FilepathAbs = func(path string) (string, error) {
-		callCount++
-		if callCount == 2 {
-			return "", os.ErrPermission
-		}
-		return oldAbs(path)
-	}
-	qm.AddTask("any2.txt", models.UploadRequest{})
-	waitForTaskStatus(t, qm, func(tasks []*models.Task) bool {
-		return len(tasks) == 2 && tasks[1].Status == models.TaskFailed
-	}, 2*time.Second)
-
-	qm.Shutdown()
-}
-
 func TestQueueManager_ProcessNext_OpenRootError(t *testing.T) {
 	localDir, err := os.MkdirTemp("", "qm_root_local")
 	if err != nil {
@@ -324,7 +281,7 @@ func TestQueueManager_ProcessNext_OpenRootError(t *testing.T) {
 	defer func() { queue.OsOpenRoot = oldOpenRoot }()
 
 	qm := queue.NewQueueManager(localDir, configDir)
-	qm.AddTask("any.txt", models.UploadRequest{})
+	_ = qm.AddTask("any.txt", models.UploadRequest{})
 	time.Sleep(50 * time.Millisecond)
 	qm.Shutdown()
 }
@@ -343,7 +300,7 @@ func TestQueueManager_ProcessNext_Traversal(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(configDir) })
 
 	qm := queue.NewQueueManager(localDir, configDir)
-	qm.AddTask("../escaped.txt", models.UploadRequest{})
+	_ = qm.AddTask("../escaped.txt", models.UploadRequest{})
 
 	waitForTaskStatus(t, qm, func(tasks []*models.Task) bool {
 		for _, task := range tasks {
@@ -401,14 +358,14 @@ func TestQueueManager_RetriesDefault(t *testing.T) {
 
 	qm := queue.NewQueueManager(localDir, configDir)
 	// MaxRetries = 0 should trigger default = 3
-	qm.AddTask("retry.txt", models.UploadRequest{MaxRetries: 0})
+	_ = qm.AddTask("retry.txt", models.UploadRequest{MaxRetries: 0})
 	// MaxRetries = 5 should hit the other branch
 	if err := os.WriteFile(filepath.Join(localDir, "retry5.txt"), []byte("data"), 0644); err != nil {
 		t.Fatalf("Failed to write fixture retry5.txt: %v", err)
 	}
-	qm.AddTask("retry5.txt", models.UploadRequest{MaxRetries: 5})
+	_ = qm.AddTask("retry5.txt", models.UploadRequest{MaxRetries: 5})
 	// Also add a non-existent file to trigger root.Open error
-	qm.AddTask("non-existent.txt", models.UploadRequest{})
+	_ = qm.AddTask("non-existent.txt", models.UploadRequest{})
 
 	time.Sleep(200 * time.Millisecond)
 	qm.Shutdown()
@@ -435,7 +392,7 @@ func TestQueueManager_PersistsPasswordEncrypted(t *testing.T) {
 	t.Cleanup(func() { queue.NewClient = oldNewClient })
 
 	qm := queue.NewQueueManager(localDir, configDir)
-	qm.AddTask("missing.txt", models.UploadRequest{Host: "h", Password: "s3cret-pass"})
+	_ = qm.AddTask("missing.txt", models.UploadRequest{Host: "h", Password: "s3cret-pass"})
 	qm.Shutdown()
 
 	data, err := os.ReadFile(filepath.Join(configDir, ".queue_state.json"))
@@ -506,13 +463,13 @@ func TestQueueManager_KeepsCredentialsItCannotDecrypt(t *testing.T) {
 
 	t.Setenv("UPLARR_SECRET_KEY", "key-a")
 	qm := queue.NewQueueManager(localDir, configDir)
-	qm.AddTask("missing.txt", models.UploadRequest{Host: "h", Password: "keep-me"})
+	_ = qm.AddTask("missing.txt", models.UploadRequest{Host: "h", Password: "keep-me"})
 	qm.Shutdown()
 
 	// A different key cannot decrypt the password; saving must not drop it.
 	t.Setenv("UPLARR_SECRET_KEY", "key-b")
 	qm = queue.NewQueueManager(localDir, configDir)
-	qm.AddTask("other.txt", models.UploadRequest{Host: "h"})
+	_ = qm.AddTask("other.txt", models.UploadRequest{Host: "h"})
 	qm.Shutdown()
 
 	t.Setenv("UPLARR_SECRET_KEY", "key-a")
@@ -537,7 +494,7 @@ func TestQueueManager_ConnectErrorIsGeneric(t *testing.T) {
 
 	qm := queue.NewQueueManager(localDir, t.TempDir())
 	defer qm.Shutdown()
-	qm.AddTask("f.txt", models.UploadRequest{Host: "10.1.2.3", Port: 2222})
+	_ = qm.AddTask("f.txt", models.UploadRequest{Host: "10.1.2.3", Port: 2222})
 
 	waitForTaskStatus(t, qm, func(tasks []*models.Task) bool {
 		return len(tasks) == 1 && tasks[0].Status == models.TaskFailed
@@ -552,7 +509,7 @@ func TestAddTasksDropsBatchFileList(t *testing.T) {
 	defer qm.Shutdown()
 
 	files := []string{"a.txt", "b.txt", "c.txt"}
-	qm.AddTasks(files, models.UploadRequest{Files: files})
+	_ = qm.AddTasks(files, models.UploadRequest{Files: files})
 	for _, task := range qm.GetTasks() {
 		if task.Config.Files != nil {
 			t.Fatalf("task %s retained the batch file list: %v", task.ID, task.Config.Files)
@@ -618,7 +575,7 @@ func TestQueueManager_UploadsThroughValidatedRoot(t *testing.T) {
 
 	qm := queue.NewQueueManager(localDir, t.TempDir())
 	t.Cleanup(qm.Shutdown)
-	qm.AddTask("file.txt", models.UploadRequest{})
+	_ = qm.AddTask("file.txt", models.UploadRequest{})
 
 	select {
 	case <-client.done:
@@ -626,10 +583,7 @@ func TestQueueManager_UploadsThroughValidatedRoot(t *testing.T) {
 		t.Fatal("upload was not started")
 	}
 
-	wantRoot, err := filepath.EvalSymlinks(localDir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	wantRoot := localDir // the worker opens LOCAL_DIR as configured
 	if client.rootName != wantRoot || client.name != "file.txt" {
 		t.Fatalf("upload got root %q name %q, want root %q name %q", client.rootName, client.name, wantRoot, "file.txt")
 	}
@@ -641,5 +595,124 @@ func TestQueueManager_UploadsThroughValidatedRoot(t *testing.T) {
 	}
 	if client.swapErr != nil {
 		t.Fatal(client.swapErr)
+	}
+}
+
+// A restart must not turn an in-flight upload into a failure: the task has to
+// come back as Pending so it resumes.
+func TestQueueManager_ShutdownKeepsRunningTaskPending(t *testing.T) {
+	t.Cleanup(queue.SetShutdownGrace(50 * time.Millisecond))
+	localDir := t.TempDir()
+	configDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(localDir, "big.bin"), []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := &stalledIOClient{started: make(chan struct{}), unblocked: make(chan struct{})}
+	oldNewClient := queue.NewClient
+	queue.NewClient = func(models.UploadRequest) queue.ClientInterface { return client }
+	t.Cleanup(func() { queue.NewClient = oldNewClient })
+
+	qm := queue.NewQueueManager(localDir, configDir)
+	if err := qm.AddTask("big.bin", models.UploadRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-client.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upload never started")
+	}
+	qm.Shutdown()
+
+	// The reloaded queue picks the task up again; keep that upload stalled so
+	// the check below sees the restored state rather than a new outcome.
+	client2 := &stalledIOClient{started: make(chan struct{}), unblocked: make(chan struct{})}
+	queue.NewClient = func(models.UploadRequest) queue.ClientInterface { return client2 }
+	qm2 := queue.NewQueueManager(localDir, configDir)
+	defer qm2.Shutdown()
+	got := qm2.GetTasks()
+	if len(got) != 1 {
+		t.Fatalf("after restart got %d tasks, want 1", len(got))
+	}
+	if got[0].Error != "" || (got[0].Status != models.TaskPending && got[0].Status != models.TaskRunning) {
+		t.Fatalf("after restart got %+v, want the task back in the queue without an error", got[0])
+	}
+}
+
+func TestQueueManager_RejectsSameRemoteTarget(t *testing.T) {
+	t.Cleanup(queue.SetShutdownGrace(50 * time.Millisecond))
+	localDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(localDir, "2025"), 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "2025", "IMG_0001.jpg"), []byte("a"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the first upload running so it counts as an active task.
+	client := &stalledIOClient{started: make(chan struct{}), unblocked: make(chan struct{})}
+	oldNewClient := queue.NewClient
+	queue.NewClient = func(models.UploadRequest) queue.ClientInterface { return client }
+	t.Cleanup(func() { queue.NewClient = oldNewClient })
+
+	qm := queue.NewQueueManager(localDir, t.TempDir())
+	defer qm.Shutdown()
+	cfg := models.UploadRequest{RemoteDir: "/upload"}
+
+	if err := qm.AddTasks([]string{"2025/IMG_0001.jpg", "2026/IMG_0001.jpg"}, cfg); err == nil {
+		t.Fatal("batch with two files of the same name was accepted")
+	}
+	if n := len(qm.GetTasks()); n != 0 {
+		t.Fatalf("rejected batch still queued %d tasks", n)
+	}
+
+	if err := qm.AddTasks([]string{"2025/IMG_0001.jpg"}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	<-client.started
+	if err := qm.AddTasks([]string{"2026/IMG_0001.jpg"}, models.UploadRequest{RemoteDir: "/upload/"}); err == nil {
+		t.Fatal("file colliding with a running task was accepted")
+	}
+	if err := qm.AddTasks([]string{"2026/IMG_0001.jpg"}, models.UploadRequest{RemoteDir: "/other"}); err != nil {
+		t.Fatalf("same name into a different remote dir was refused: %v", err)
+	}
+	if err := qm.AddTasks([]string{"x/IMG_0001.jpg"}, models.UploadRequest{RemoteDir: "/upload", Host: "SERVER-B"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := qm.AddTasks([]string{"y/IMG_0001.jpg"}, models.UploadRequest{RemoteDir: "/upload", Host: "server-b"}); err == nil {
+		t.Fatal("host names differing only in case were treated as different servers")
+	}
+	if err := qm.AddTasks([]string{"2026/IMG_0001.jpg"}, models.UploadRequest{RemoteDir: "/upload", Host: "server-c"}); err != nil {
+		t.Fatalf("same path on a different server was refused: %v", err)
+	}
+	// A file named like another upload's partial file must not share it.
+	if err := qm.AddTasks([]string{"clip.tmp", "clip"}, models.UploadRequest{RemoteDir: "/tmpcase"}); err == nil {
+		t.Fatal("clip.tmp and clip were accepted together; clip's partial file is clip.tmp")
+	}
+}
+
+// A state file that cannot be parsed must be left alone, not replaced by an
+// empty queue, and saves must not leave temp files behind.
+func TestQueueManager_CorruptStateIsKept(t *testing.T) {
+	configDir := t.TempDir()
+	statePath := filepath.Join(configDir, ".queue_state.json")
+	corrupt := []byte(`{"tasks":[{"task"`)
+	if err := os.WriteFile(statePath, corrupt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	qm := queue.NewQueueManager(t.TempDir(), configDir)
+	qm.Shutdown()
+	if got, _ := os.ReadFile(statePath); string(got) != string(corrupt) {
+		t.Fatalf("corrupt state file was overwritten: %q", got)
+	}
+
+	restore := queue.SetSaveDelay(time.Millisecond)
+	defer restore()
+	qm = queue.NewQueueManager(t.TempDir(), configDir)
+	_ = qm.AddTasks([]string{"a.txt"}, models.UploadRequest{})
+	qm.Shutdown()
+	if _, err := os.Stat(statePath + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("temp state file left behind: %v", err)
+	}
+	if got, _ := os.ReadFile(statePath); !strings.Contains(string(got), "a.txt") {
+		t.Fatalf("new state was not saved: %q", got)
 	}
 }

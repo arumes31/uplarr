@@ -184,8 +184,6 @@ func generateToken() (string, error) {
 type FileSystem interface {
 	MkdirAll(path string, perm os.FileMode) error
 	OpenRoot(name string) (Root, error)
-	EvalSymlinks(path string) (string, error)
-	Abs(path string) (string, error)
 	ReadFile(name string) ([]byte, error)
 }
 
@@ -212,9 +210,7 @@ func (f realFileSystem) OpenRoot(name string) (Root, error) {
 	}
 	return realRoot{r}, nil
 }
-func (f realFileSystem) EvalSymlinks(path string) (string, error) { return filepath.EvalSymlinks(path) }
-func (f realFileSystem) Abs(path string) (string, error)          { return filepath.Abs(path) }
-func (f realFileSystem) ReadFile(name string) ([]byte, error)     { return ui.StaticAssets.ReadFile(name) }
+func (f realFileSystem) ReadFile(name string) ([]byte, error) { return ui.StaticAssets.ReadFile(name) }
 
 type realRoot struct{ *os.Root }
 
@@ -231,8 +227,6 @@ var DefaultFS FileSystem = realFileSystem{}
 var (
 	OsMkdirAll           = DefaultFS.MkdirAll
 	OsOpenRoot           = DefaultFS.OpenRoot
-	FilepathEvalSymlinks = DefaultFS.EvalSymlinks
-	FilepathAbs          = DefaultFS.Abs
 	StaticAssetsReadFile = DefaultFS.ReadFile
 )
 
@@ -243,7 +237,6 @@ type SFTPClient interface {
 	Remove(path string) error
 	Rename(oldpath, newpath string) error
 	Mkdir(path string) error
-	GetRemoteDir() string
 }
 
 var NewSFTPClient = func(req models.UploadRequest) SFTPClient {
@@ -263,6 +256,7 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 	// adds CSRF checks, body limits and security headers.
 	mux := http.NewServeMux()
 	outer := http.NewServeMux()
+	remote := newRemotePool(30 * time.Second)
 	outer.Handle("/", secureHandler(mux))
 
 	withAuth := func(next http.HandlerFunc) http.HandlerFunc {
@@ -452,6 +446,10 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 	})
 
 	mux.HandleFunc("/api/logs", withAuth(func(w http.ResponseWriter, r *http.Request) {
+		// The stream never ends: renew the write deadline on every write
+		// instead of the server-wide WriteTimeout, so only a stalled client
+		// is cut off.
+		w = renewingWriter(w)
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
@@ -501,46 +499,17 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 	})
 
 	mux.HandleFunc("/api/files", withAuth(func(w http.ResponseWriter, r *http.Request) {
-		relPath := filepath.Clean(r.URL.Query().Get("path"))
-		if relPath == "." {
-			relPath = ""
-		}
-		fullPath := filepath.Join(config.LocalDir, relPath)
-
-		absLocalDir, err := FilepathAbs(config.LocalDir)
-		if err != nil {
-			logger.Error(fmt.Sprintf("FilepathAbs error: %v", err))
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-			return
-		}
-		absLocalDir, _ = FilepathEvalSymlinks(absLocalDir)
-
-		absFullPath, err := FilepathAbs(fullPath)
-		if err == nil {
-			absFullPath, _ = FilepathEvalSymlinks(absFullPath)
-		}
-
-		if err != nil {
-			relPath = ""
-		} else {
-			rel, err := filepath.Rel(absLocalDir, absFullPath)
-			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				relPath = ""
-			}
+		rel, ok := queue.LocalRel(r.URL.Query().Get("path"))
+		if !ok {
+			rel = "."
 		}
 
 		files, err := func() ([]os.DirEntry, error) {
-			root, err := OsOpenRoot(absLocalDir)
+			root, err := OsOpenRoot(config.LocalDir)
 			if err != nil {
 				return nil, err
 			}
 			defer func() { _ = root.Close() }()
-
-			// Compute rel path from evaluated root
-			rel, err := filepath.Rel(absLocalDir, absFullPath)
-			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				rel = "."
-			}
 
 			f, err := root.Open(rel)
 			if err != nil {
@@ -574,8 +543,12 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 		}
 
 		w.Header().Set("Content-Type", "application/json")
+		currentPath := ""
+		if rel != "." {
+			currentPath = filepath.ToSlash(rel)
+		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"current_path": relPath,
+			"current_path": currentPath,
 			"files":        fileInfos,
 		})
 	}))
@@ -587,34 +560,16 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 			return
 		}
 
-		fullPath := filepath.Join(config.LocalDir, req.Path)
-		// Security check
-		absLocalDir, err := FilepathAbs(config.LocalDir)
-		if err != nil {
-			logger.Error(fmt.Sprintf("FilepathAbs error (config.LocalDir): %v", err))
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-			return
-		}
-		absLocalDir, _ = FilepathEvalSymlinks(absLocalDir)
-
-		absPath, err := FilepathAbs(fullPath)
-		if err != nil {
-			logger.Error(fmt.Sprintf("FilepathAbs error (fullPath): %v", err))
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-			return
-		}
-		// EvalSymlinks might fail if path doesn't exist yet (mkdir), so we check error
-		if evalPath, err := FilepathEvalSymlinks(absPath); err == nil {
-			absPath = evalPath
-		}
-
-		rel, err := filepath.Rel(absLocalDir, absPath)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		// The target itself is not resolved: deleting or renaming a symlink
+		// must act on the link, never on what it points to. os.Root keeps
+		// every operation inside LocalDir.
+		rel, ok := queue.LocalRel(req.Path)
+		if !ok {
 			http.Error(w, "Unauthorized path", http.StatusUnauthorized)
 			return
 		}
 
-		if rel == "." || rel == "" {
+		if rel == "." {
 			if req.Action == "delete" || req.Action == "rename" {
 				http.Error(w, "Cannot perform action on root directory", http.StatusForbidden)
 				return
@@ -622,7 +577,7 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 		}
 
 		// Security check: use OsOpenRoot for hardware-level containment
-		root, err := OsOpenRoot(absLocalDir)
+		root, err := OsOpenRoot(config.LocalDir)
 		if err != nil {
 			logger.Error(fmt.Sprintf("OsOpenRoot error: %v", err))
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
@@ -639,18 +594,7 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 				http.Error(w, "Invalid new name", http.StatusBadRequest)
 				return
 			}
-			newPath := filepath.Join(filepath.Dir(absPath), req.NewName)
-			newPath, err = FilepathAbs(newPath)
-			if err != nil {
-				logger.Error(fmt.Sprintf("FilepathAbs error (newPath): %v", err))
-				http.Error(w, "Internal server error", http.StatusInternalServerError)
-				return
-			}
-			newRel, err := filepath.Rel(absLocalDir, newPath)
-			if err != nil || newRel == ".." || strings.HasPrefix(newRel, ".."+string(filepath.Separator)) {
-				http.Error(w, "Invalid target name", http.StatusBadRequest)
-				return
-			}
+			newRel := filepath.Join(filepath.Dir(rel), req.NewName)
 			errAct = root.Rename(rel, newRel)
 		case "mkdir":
 			errAct = root.MkdirAll(rel, 0750)
@@ -673,47 +617,22 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 			return
 		}
 
-		relPath := filepath.Clean(r.URL.Query().Get("path"))
-		if relPath == "" || relPath == "." {
+		// Downloads can outlast the server-wide WriteTimeout; renew the
+		// deadline per write so only a stalled client is cut off.
+		w = renewingWriter(w)
+
+		rel, ok := queue.LocalRel(r.URL.Query().Get("path"))
+		if !ok {
+			http.Error(w, "Unauthorized path", http.StatusUnauthorized)
+			return
+		}
+		if rel == "." {
 			http.Error(w, "Bad request", http.StatusBadRequest)
 			return
 		}
 
-		fullPath := filepath.Join(config.LocalDir, relPath)
-
-		absLocalDir, err := FilepathAbs(config.LocalDir)
-		if err != nil {
-			logger.Error(fmt.Sprintf("FilepathAbs error: %v", err))
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-			return
-		}
-		absLocalDir, _ = FilepathEvalSymlinks(absLocalDir)
-
-		absPath, err := FilepathAbs(fullPath)
-		if err != nil {
-			logger.Error(fmt.Sprintf("FilepathAbs error (fullPath): %v", err))
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-			return
-		}
-
-		if evalPath, err := FilepathEvalSymlinks(absPath); err == nil {
-			absPath = evalPath
-		}
-
-		rel, err := filepath.Rel(absLocalDir, absPath)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			http.Error(w, "Unauthorized path", http.StatusUnauthorized)
-			return
-		}
-
-		if !filepath.IsLocal(rel) {
-			http.Error(w, "Unauthorized path", http.StatusUnauthorized)
-			return
-		}
-
-		// Serve through os.Root so a symlink swapped in after the check above
-		// still cannot reach outside LocalDir.
-		root, err := OsOpenRoot(absLocalDir)
+		// Serve through os.Root so a symlink cannot reach outside LocalDir.
+		root, err := OsOpenRoot(config.LocalDir)
 		if err != nil {
 			logger.Error(fmt.Sprintf("OsOpenRoot error: %v", err))
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
@@ -775,14 +694,12 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 			return
 		}
 
-		client := NewSFTPClient(req)
-
-		if err := client.Connect(); err != nil {
+		client, release, err := remote.get(req)
+		if err != nil {
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": connectErrorMessage(err)})
 			return
 		}
-		defer client.Close()
 
 		remotePath := r.URL.Query().Get("path")
 		if remotePath == "" {
@@ -790,6 +707,7 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 		}
 
 		files, err := client.ReadRemoteDir(remotePath)
+		release(err)
 		if err != nil {
 			logger.Error(fmt.Sprintf("ReadRemoteDir error: %v", err))
 			w.WriteHeader(http.StatusInternalServerError)
@@ -810,26 +728,22 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 			return
 		}
 
-		client := NewSFTPClient(req.Config)
+		if req.Action == "rename" && (req.NewName == "" || req.NewName == "." || req.NewName == ".." || strings.ContainsAny(req.NewName, "/\\")) {
+			http.Error(w, "Invalid new name", http.StatusBadRequest)
+			return
+		}
+		if req.Action != "delete" && req.Action != "rename" && req.Action != "mkdir" {
+			http.Error(w, "Invalid action", http.StatusBadRequest)
+			return
+		}
 
-		if err := client.Connect(); err != nil {
+		// The SFTP account's own permissions bound what can be changed; the
+		// remote dir in the request is not a security boundary.
+		client, release, err := remote.get(req.Config)
+		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": connectErrorMessage(err)})
-			return
-		}
-		defer client.Close()
-
-		// Remote security check: ensure req.Path is within RemoteDir
-		// Use path (POSIX) package for SFTP paths which always use forward slashes
-		normalizedBase := pathpkg.Clean(strings.ReplaceAll(client.GetRemoteDir(), "\\", "/"))
-		normalizedTarget := pathpkg.Clean(strings.ReplaceAll(req.Path, "\\", "/"))
-		// filepath.Rel is OS-dependent; to handle POSIX (SFTP) paths correctly on all platforms,
-		// we convert them to the local OS format first, compute the relative path, then convert back to forward slashes.
-		rel, err := filepath.Rel(filepath.FromSlash(normalizedBase), filepath.FromSlash(normalizedTarget))
-		normalizedRel := filepath.ToSlash(rel)
-		if err != nil || normalizedRel == ".." || strings.HasPrefix(normalizedRel, "../") {
-			http.Error(w, "Unauthorized remote path", http.StatusUnauthorized)
 			return
 		}
 
@@ -838,18 +752,12 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 		case "delete":
 			errAct = client.Remove(req.Path)
 		case "rename":
-			if req.NewName == "" || req.NewName == "." || req.NewName == ".." || strings.Contains(req.NewName, "/") {
-				http.Error(w, "Invalid new name", http.StatusBadRequest)
-				return
-			}
-			newPath := filepath.ToSlash(filepath.Join(filepath.Dir(req.Path), req.NewName))
-			errAct = client.Rename(req.Path, newPath)
+			// SFTP paths are POSIX; keep source and target in one form.
+			errAct = client.Rename(req.Path, pathpkg.Join(pathpkg.Dir(req.Path), req.NewName))
 		case "mkdir":
 			errAct = client.Mkdir(req.Path)
-		default:
-			http.Error(w, "Invalid action", http.StatusBadRequest)
-			return
 		}
+		release(errAct)
 
 		if errAct != nil {
 			logger.Error(fmt.Sprintf("Remote action '%s' failed: %v", req.Action, errAct))
@@ -875,18 +783,10 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 			return
 		}
 
-		// Validate file paths exist before enqueuing and ensure they stay
-		// within LocalDir (fixes CodeQL: uncontrolled data in path expression)
-		baseDirAbs, err := filepath.Abs(config.LocalDir)
-		if err != nil {
-			logger.Error(fmt.Sprintf("filepath.Abs error for config.LocalDir: %v", err))
-			http.Error(w, "Server configuration error", http.StatusInternalServerError)
-			return
-		}
-
-		// Stat through os.Root so symlinks pointing outside LocalDir are
-		// rejected here as well as in the upload worker.
-		localRoot, err := os.OpenRoot(baseDirAbs)
+		// Validate that every file exists inside LocalDir before enqueuing.
+		// Stat goes through os.Root so symlinks pointing outside are rejected
+		// here as well as in the upload worker.
+		localRoot, err := os.OpenRoot(config.LocalDir)
 		if err != nil {
 			logger.Error(fmt.Sprintf("os.OpenRoot error for config.LocalDir: %v", err))
 			http.Error(w, "Server configuration error", http.StatusInternalServerError)
@@ -897,25 +797,18 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 		var invalidFiles []string
 		var validFiles []string
 		for _, file := range req.Files {
-			fullPath := filepath.Join(baseDirAbs, file)
-			fullPathAbs, err := filepath.Abs(fullPath)
-			if err != nil {
+			rel, ok := queue.LocalRel(file)
+			if !ok || rel == "." {
 				invalidFiles = append(invalidFiles, file)
 				continue
 			}
-
-			rel, err := filepath.Rel(baseDirAbs, fullPathAbs)
-			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-				invalidFiles = append(invalidFiles, file)
-				continue
-			}
-
 			if _, err := localRoot.Stat(rel); err != nil {
 				invalidFiles = append(invalidFiles, file)
 				continue
 			}
-
-			validFiles = append(validFiles, file)
+			// Queue the normalised path, so admission checks and the
+			// worker see the same file name.
+			validFiles = append(validFiles, filepath.ToSlash(rel))
 		}
 		if len(invalidFiles) > 0 {
 			w.Header().Set("Content-Type", "application/json")
@@ -927,9 +820,15 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 			return
 		}
 
+		w.Header().Set("Content-Type", "application/json")
 		if len(validFiles) > 0 {
+			// Apply the requested limits before the batch can start.
 			qm.UpdateHostLimiter(req.Host, req.RateLimitKBps, req.MinLimitKBps, req.MaxLatencyMs, req.ConcurrentFiles)
-			qm.AddTasks(validFiles, req)
+			if err := qm.AddTasks(validFiles, req); err != nil {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+				return
+			}
 		}
 
 		_ = json.NewEncoder(w).Encode(map[string]string{"message": "Tasks added to queue"})

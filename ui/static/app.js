@@ -1384,11 +1384,19 @@ document.addEventListener('DOMContentLoaded', () => {
         return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
     };
 
+    let lastQueueBody = '';
+    let lastQueueHasRunning = false;
     const fetchQueue = async () => {
         try {
             const res = await fetch('/api/queue');
             if (res.status === 401) return handleAuthFailure('fetchQueue', 401);
-            const tasks = await res.json();
+            // Polled every second: skip rebuilding the table when nothing changed.
+            const body = await res.text();
+            // Running rows recompute rate and ETA from the clock, so keep those live.
+            if (body === lastQueueBody && !lastQueueHasRunning) return;
+            lastQueueBody = body;
+            const tasks = JSON.parse(body);
+            lastQueueHasRunning = tasks.some(task => task.status === 'Running');
             
             let activeBytesSum = 0;
             queueBody.innerHTML = '';
