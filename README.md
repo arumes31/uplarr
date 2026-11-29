@@ -164,12 +164,13 @@ the Web UI. The two `UPLARR_SFTP_*` variables tune transport throughput — see
 
 ## 💾 Storage & Persistence
 
-Uplarr maintains a background queue that survives container and process restarts.
+Uplarr maintains a background queue that survives container and process restarts. Uploads that are running when the app stops go back to *Pending* and resume from the partial `.tmp` file on the server.
 
 - **State File**: `.queue_state.json` (SFTP passwords are stored AES-GCM encrypted with the key from `UPLARR_SECRET_KEY` or `.secret_key`)
 - **Location**: Stored in your configured `CONFIG_DIR` (defaults to `./config`).
 - **Isolation**: Keeping state in a separate directory allows you to mount `LOCAL_DIR` as **read-only** (`:ro`), improving overall security for your media files.
 - **Persistence**: The `CONFIG_DIR` mount **must be writable** (`:rw`) for the application to save its queue.
+- **Remote file names**: Files are uploaded into the remote directory by file name, without their local subfolders. A batch that would put two files on the same remote name (for example `2025/IMG_0001.jpg` and `2026/IMG_0001.jpg`), or one that clashes with a file still in the queue, is refused.
 
 ---
 

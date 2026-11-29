@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -19,10 +20,38 @@ import (
 	"golang.org/x/time/rate"
 )
 
-var (
-	FilepathAbs = filepath.Abs
-	OsOpenRoot  = os.OpenRoot
-)
+var OsOpenRoot = os.OpenRoot
+
+// saveDelay batches queue-state writes: every status change marks the state
+// dirty and at most one write happens per delay, instead of rewriting the
+// whole file for every task start and finish.
+var saveDelay = 2 * time.Second
+
+const stateFile = ".queue_state.json"
+
+// LocalRel turns a client-supplied path into a path relative to LOCAL_DIR.
+// Leading slashes are ignored and anything that would leave the directory is
+// rejected. os.Root enforces the same boundary, symlinks included, at open
+// time, so callers must still go through a root.
+func LocalRel(p string) (string, bool) {
+	rel := filepath.Clean(strings.TrimLeft(filepath.FromSlash(p), `/\`))
+	return rel, filepath.IsLocal(rel)
+}
+
+// limiterSettings maps the UI's KB/s and ms values to limiter settings. A zero
+// rate means unlimited, except under latency control, which needs a ceiling to
+// throttle down from.
+func limiterSettings(rateKBps, minKBps, maxLatencyMs int) (limit, minLimit rate.Limit, maxLat time.Duration) {
+	limit = rate.Limit(rateKBps * 1024)
+	if limit == 0 && maxLatencyMs > 0 {
+		limit = rate.Limit(100 * 1024 * 1024)
+	}
+	minLimit = rate.Limit(minKBps * 1024)
+	if minLimit == 0 {
+		minLimit = 10240 // 10 KB/s floor
+	}
+	return limit, minLimit, time.Duration(maxLatencyMs) * time.Millisecond
+}
 
 type ClientInterface interface {
 	Connect() error
@@ -46,9 +75,7 @@ var NewClient = func(req models.UploadRequest) ClientInterface {
 		DeleteAfterVerify:       req.DeleteAfterVerify,
 		Overwrite:               req.Overwrite,
 		SkipHostKeyVerification: req.SkipHostKeyVerification,
-		RateLimitKBps:           req.RateLimitKBps,
 		MaxLatencyMs:            req.MaxLatencyMs,
-		MinLimitKBps:            req.MinLimitKBps,
 	}
 }
 
@@ -75,6 +102,11 @@ type QueueManager struct {
 	// (wrong or missing key), keyed by task ID, so saving the queue never
 	// silently discards them. Written only by loadState.
 	retained map[string]retainedSecret
+	// encCache holds each task's encrypted password so a save does not
+	// re-encrypt every queued password again.
+	encCache map[string]string
+	dirty    bool
+	saveCh   chan struct{}
 }
 
 type retainedSecret struct {
@@ -108,10 +140,13 @@ func NewQueueManager(localDir, configDir string) *QueueManager {
 		maxConcurrent: 1,
 		secretKey:     secretKey,
 		retained:      make(map[string]retainedSecret),
+		encCache:      make(map[string]string),
+		saveCh:        make(chan struct{}, 1),
 	}
 	qm.loadState()
-	qm.wg.Add(1)
+	qm.wg.Add(2)
 	go qm.processLoop()
+	go qm.saveLoop()
 	return qm
 }
 
@@ -143,6 +178,9 @@ func (qm *QueueManager) sealConfig(t *models.Task) (models.UploadRequest, string
 	cfg.Password = ""
 	if qm.secretKey == nil {
 		return cfg, ""
+	}
+	if enc, ok := qm.encCache[t.ID]; ok {
+		return cfg, enc
 	}
 	enc, err := encryptSecret(qm.secretKey, password)
 	if err != nil {
@@ -180,38 +218,75 @@ func (qm *QueueManager) openConfig(d diskTask) models.UploadRequest {
 	return cfg
 }
 
+// saveStateLocked writes the queue state now. Callers must hold qm.mu for
+// writing; everything else should call markDirty.
 func (qm *QueueManager) saveStateLocked() {
-	var dt []diskTask
+	qm.dirty = false
+	dt := make([]diskTask, 0, len(qm.tasks))
+	cache := make(map[string]string, len(qm.tasks))
 	for _, t := range qm.tasks {
 		cfg, enc := qm.sealConfig(t)
+		if enc != "" {
+			cache[t.ID] = enc
+		}
 		dt = append(dt, diskTask{Task: t, Config: cfg, PasswordEnc: enc})
 	}
-	state := diskState{
-		Tasks:         dt,
-		MaxConcurrent: qm.maxConcurrent,
+	qm.encCache = cache
+	data, err := json.Marshal(diskState{Tasks: dt, MaxConcurrent: qm.maxConcurrent})
+	if err != nil {
+		logger.Error(fmt.Sprintf("failed to encode queue state: %v", err))
+		return
 	}
-	data, err := json.MarshalIndent(state, "", "  ")
-	if err == nil {
-		root, err := OsOpenRoot(qm.configDir)
-		if err != nil {
-			logger.Error(fmt.Sprintf("failed to open config root for saving state: %v", err))
-			return
-		}
-		defer func() {
-			if err := root.Close(); err != nil {
-				logger.Error(fmt.Sprintf("failed to close config root: %v", err))
-			}
-		}()
-		if err := root.WriteFile(".queue_state.json", data, 0600); err != nil {
-			logger.Error(fmt.Sprintf("failed to save queue state: %v", err))
-		}
+	root, err := OsOpenRoot(qm.configDir)
+	if err != nil {
+		logger.Error(fmt.Sprintf("failed to open config root for saving state: %v", err))
+		return
+	}
+	defer func() { _ = root.Close() }()
+	// Write a temp file and rename it over the old state, so a crash mid-write
+	// leaves the previous state intact instead of a truncated file.
+	if err := root.WriteFile(stateFile+".tmp", data, 0600); err != nil {
+		logger.Error(fmt.Sprintf("failed to save queue state: %v", err))
+		return
+	}
+	if err := root.Rename(stateFile+".tmp", stateFile); err != nil {
+		logger.Error(fmt.Sprintf("failed to save queue state: %v", err))
 	}
 }
 
-func (qm *QueueManager) saveState() {
-	qm.mu.RLock()
-	defer qm.mu.RUnlock()
-	qm.saveStateLocked()
+// markDirty schedules a state save. Callers must hold qm.mu for writing.
+func (qm *QueueManager) markDirty() {
+	qm.dirty = true
+	select {
+	case qm.saveCh <- struct{}{}:
+	default:
+	}
+}
+
+// flushState writes pending state changes, if any.
+func (qm *QueueManager) flushState() {
+	qm.mu.Lock()
+	defer qm.mu.Unlock()
+	if qm.dirty {
+		qm.saveStateLocked()
+	}
+}
+
+func (qm *QueueManager) saveLoop() {
+	defer qm.wg.Done()
+	for {
+		select {
+		case <-qm.ctx.Done():
+			return
+		case <-qm.saveCh:
+		}
+		select {
+		case <-qm.ctx.Done():
+			return
+		case <-time.After(saveDelay):
+		}
+		qm.flushState()
+	}
 }
 
 func (qm *QueueManager) loadState() {
@@ -221,67 +296,54 @@ func (qm *QueueManager) loadState() {
 	}
 	defer func() { _ = root.Close() }()
 
-	// Rewrite state files from older versions straight away so plaintext
-	// passwords do not linger on disk until the queue next changes.
-	legacyPlaintext := false
-	defer func() {
-		if legacyPlaintext && qm.secretKey != nil {
-			qm.saveStateLocked()
-		}
-	}()
-
-	data, err := root.ReadFile(".queue_state.json")
-	if err == nil {
-		var state diskState
-		if err := json.Unmarshal(data, &state); err == nil {
-			var loaded []*models.Task
-			for _, d := range state.Tasks {
-				if d.Task != nil {
-					d.Task.Config = qm.openConfig(d)
-					legacyPlaintext = legacyPlaintext || (d.PasswordEnc == "" && d.Config.Password != "")
-					if d.Task.Status == models.TaskRunning {
-						d.Task.Status = models.TaskPending
-					}
-					idVal, _ := strconv.ParseUint(d.Task.ID, 10, 64)
-					if idVal > qm.nextID {
-						qm.nextID = idVal
-					}
-					loaded = append(loaded, d.Task)
-				}
-			}
-			qm.tasks = loaded
-			if state.MaxConcurrent > 0 {
-				qm.maxConcurrent = state.MaxConcurrent
-			}
-			if len(qm.tasks) > 0 {
-				go qm.trigger()
-			}
-		} else {
-			// Fallback for old state format (just a slice of diskTask)
-			var dt []diskTask
-			if err := json.Unmarshal(data, &dt); err == nil {
-				var loaded []*models.Task
-				for _, d := range dt {
-					if d.Task != nil {
-						d.Task.Config = qm.openConfig(d)
-						legacyPlaintext = legacyPlaintext || (d.PasswordEnc == "" && d.Config.Password != "")
-						if d.Task.Status == models.TaskRunning {
-							d.Task.Status = models.TaskPending
-						}
-						idVal, _ := strconv.ParseUint(d.Task.ID, 10, 64)
-						if idVal > qm.nextID {
-							qm.nextID = idVal
-						}
-						loaded = append(loaded, d.Task)
-					}
-				}
-				qm.tasks = loaded
-				if len(qm.tasks) > 0 {
-					go qm.trigger()
-				}
-			}
+	data, err := root.ReadFile(stateFile)
+	if err != nil {
+		return
+	}
+	var state diskState
+	if err := json.Unmarshal(data, &state); err != nil {
+		// Fallback for the old state format (just a slice of diskTask).
+		state = diskState{}
+		if err := json.Unmarshal(data, &state.Tasks); err != nil {
+			logger.Error(fmt.Sprintf("queue state %s is unreadable, starting with an empty queue: %v", stateFile, err))
+			return
 		}
 	}
+
+	legacyPlaintext := false
+	for _, d := range state.Tasks {
+		if d.Task == nil {
+			continue
+		}
+		d.Task.Config = qm.openConfig(d)
+		legacyPlaintext = legacyPlaintext || (d.PasswordEnc == "" && d.Config.Password != "")
+		switch d.Task.Status {
+		case models.TaskRunning:
+			d.Task.Status = models.TaskPending
+		case models.TaskCompleted, models.TaskFailed:
+			d.Task.LocalFileExists = qm.localFileExists(d.Task.FileName)
+		}
+		if idVal, _ := strconv.ParseUint(d.Task.ID, 10, 64); idVal > qm.nextID {
+			qm.nextID = idVal
+		}
+		qm.tasks = append(qm.tasks, d.Task)
+	}
+	if state.MaxConcurrent > 0 {
+		qm.maxConcurrent = state.MaxConcurrent
+	}
+	// Rewrite state files from older versions straight away so plaintext
+	// passwords do not linger on disk until the queue next changes.
+	if legacyPlaintext && qm.secretKey != nil {
+		qm.saveStateLocked()
+	}
+	if len(qm.tasks) > 0 {
+		go qm.trigger()
+	}
+}
+
+func (qm *QueueManager) localFileExists(name string) bool {
+	_, err := os.Stat(filepath.Join(qm.localDir, name))
+	return err == nil
 }
 
 func (qm *QueueManager) Shutdown() {
@@ -300,6 +362,7 @@ func (qm *QueueManager) Shutdown() {
 	}
 
 	qm.taskWG.Wait()
+	qm.flushState()
 }
 
 func (qm *QueueManager) getOrCreateLimiter(config models.UploadRequest) *sftpclient.Limiter {
@@ -310,17 +373,7 @@ func (qm *QueueManager) getOrCreateLimiter(config models.UploadRequest) *sftpcli
 	qm.mu.Lock()
 	defer qm.mu.Unlock()
 
-	limit := rate.Limit(config.RateLimitKBps * 1024)
-	if limit == 0 {
-		limit = rate.Limit(100 * 1024 * 1024) // 100MB/s default
-	}
-
-	minLimit := rate.Limit(config.MinLimitKBps * 1024)
-	if minLimit == 0 {
-		minLimit = 10240 // Default 10 KB/s floor
-	}
-
-	maxLat := time.Duration(config.MaxLatencyMs) * time.Millisecond
+	limit, minLimit, maxLat := limiterSettings(config.RateLimitKBps, config.MinLimitKBps, config.MaxLatencyMs)
 	host := config.Host
 
 	limiter, exists := qm.limiters[host]
@@ -372,18 +425,7 @@ func (qm *QueueManager) UpdateHostLimiter(host string, rateLimitKBps, minLimitKB
 	qm.mu.Unlock()
 
 	if exists {
-		limit := rate.Limit(rateLimitKBps * 1024)
-		if limit == 0 && maxLatencyMs > 0 {
-			limit = rate.Limit(100 * 1024 * 1024)
-		}
-
-		minLimit := rate.Limit(minLimitKBps * 1024)
-		if minLimit == 0 {
-			minLimit = 10240
-		}
-
-		maxLat := time.Duration(maxLatencyMs) * time.Millisecond
-		limiter.UpdateConfig(limit, minLimit, maxLat)
+		limiter.UpdateConfig(limiterSettings(rateLimitKBps, minLimitKBps, maxLatencyMs))
 		logger.Info(fmt.Sprintf("Live-updated throttling for host %s: %v KB/s, %v KB/s min, %v ms latency", host, rateLimitKBps, minLimitKBps, maxLatencyMs))
 	}
 
@@ -392,6 +434,7 @@ func (qm *QueueManager) UpdateHostLimiter(host string, rateLimitKBps, minLimitKB
 		qm.mu.Lock()
 		if qm.maxConcurrent != concurrentFiles {
 			qm.maxConcurrent = concurrentFiles
+			qm.markDirty()
 			logger.Info(fmt.Sprintf("Live-updated concurrency: %d simultaneous transfers", qm.maxConcurrent))
 		}
 		qm.mu.Unlock()
@@ -399,36 +442,53 @@ func (qm *QueueManager) UpdateHostLimiter(host string, rateLimitKBps, minLimitKB
 	}
 }
 
-// ⚡ Bolt: Batch adding tasks prevents O(N) disk writes to the state file
-func (qm *QueueManager) AddTasks(fileNames []string, config models.UploadRequest) {
+// remoteTarget is the remote file a task writes. Uploads are flattened into
+// the remote directory, so two tasks with the same target would overwrite
+// each other (and share one .tmp file while both run).
+func remoteTarget(remoteDir, fileName string) string {
+	return path.Join(path.Clean(filepath.ToSlash(remoteDir)), path.Base(filepath.ToSlash(fileName)))
+}
+
+// AddTasks queues one task per file. It refuses the whole batch if two files
+// would land on the same remote file, within the batch or against a task that
+// is still queued or running.
+func (qm *QueueManager) AddTasks(fileNames []string, config models.UploadRequest) error {
 	// Each task carries its own FileName; keeping the whole batch list on every
 	// task would make state files and snapshots grow quadratically.
 	config.Files = nil
 	qm.mu.Lock()
+	defer qm.mu.Unlock()
+
+	taken := make(map[string]string)
+	for _, t := range qm.tasks {
+		if t.Status == models.TaskPending || t.Status == models.TaskRunning || t.Status == models.TaskPaused {
+			taken[remoteTarget(t.RemoteDir, t.FileName)] = t.FileName
+		}
+	}
+	for _, fileName := range fileNames {
+		target := remoteTarget(config.RemoteDir, fileName)
+		if other, ok := taken[target]; ok {
+			return fmt.Errorf("%s and %s would both be uploaded to %s", other, fileName, target)
+		}
+		taken[target] = fileName
+	}
+
 	for _, fileName := range fileNames {
 		qm.nextID++
-		id := qm.nextID
-		task := &models.Task{
-			ID:        strconv.FormatUint(id, 10),
+		qm.tasks = append(qm.tasks, &models.Task{
+			ID:        strconv.FormatUint(qm.nextID, 10),
 			FileName:  fileName,
 			RemoteDir: config.RemoteDir,
 			Status:    models.TaskPending,
 			CreatedAt: time.Now(),
 			Config:    config,
-		}
-		qm.tasks = append(qm.tasks, task)
+		})
 	}
-	qm.mu.Unlock()
 	if len(fileNames) > 0 {
-		qm.saveState()
-		for i := 0; i < len(fileNames); i++ {
-			qm.trigger()
-		}
+		qm.markDirty()
+		qm.trigger()
 	}
-}
-
-func (qm *QueueManager) AddTask(fileName string, config models.UploadRequest) {
-	qm.AddTasks([]string{fileName}, config)
+	return nil
 }
 
 func (qm *QueueManager) trigger() {
@@ -473,7 +533,6 @@ func (qm *QueueManager) processLoop() {
 				go qm.runTask(nextTask)
 			}
 			qm.mu.Unlock()
-			qm.saveState() // Persist the updated statuses
 		}
 	}
 }
@@ -533,38 +592,16 @@ func (qm *QueueManager) processTask(nextTask *models.Task) {
 	}
 
 	err := func() error {
-		baseDir, err := FilepathAbs(qm.localDir)
-		if err != nil {
-			return err
-		}
-		if evalBase, evalErr := filepath.EvalSymlinks(baseDir); evalErr != nil {
-			logger.Info(fmt.Sprintf("Warning: could not evaluate symlinks for base dir %s: %v", baseDir, evalErr))
-		} else {
-			baseDir = evalBase
-		}
-
-		candidatePath := filepath.Join(baseDir, nextTask.FileName)
-		candidatePath, err = FilepathAbs(candidatePath)
-		if err != nil {
-			return err
-		}
-
-		if realPath, evalErr := filepath.EvalSymlinks(candidatePath); evalErr != nil {
-			logger.Info(fmt.Sprintf("Warning: could not evaluate symlinks for candidate path %s: %v", candidatePath, evalErr))
-		} else {
-			candidatePath = realPath
-		}
-
-		rel, err := filepath.Rel(baseDir, candidatePath)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		rel, ok := LocalRel(nextTask.FileName)
+		if !ok || rel == "." {
 			return fmt.Errorf("invalid file path: traversal detected")
 		}
 
-		// Open and verify the file through an os.Root scoped to baseDir before
+		// Open and verify the file through an os.Root scoped to LOCAL_DIR before
 		// connecting. The upload itself reopens (and optionally deletes) the
 		// file through the same root, so an entry swapped for an escaping
 		// symlink after this check is still rejected instead of being read.
-		root, err := OsOpenRoot(baseDir)
+		root, err := OsOpenRoot(qm.localDir)
 		if err != nil {
 			return fmt.Errorf("failed to open root for validation: %v", err)
 		}
@@ -606,12 +643,19 @@ func (qm *QueueManager) processTask(nextTask *models.Task) {
 		return client.UploadRootFileWithRetry(taskCtx, root, rel, retries)
 	}()
 
+	exists := qm.localFileExists(nextTask.FileName)
 	qm.mu.Lock()
-	if err != nil {
+	switch {
+	case err != nil && qm.ctx.Err() != nil:
+		// Shutting down: the transfer was interrupted, not failed. Keep it
+		// queued so it resumes after the restart.
+		nextTask.Status = models.TaskPending
+		logger.Info(fmt.Sprintf("Task interrupted by shutdown, will resume: %s", nextTask.FileName))
+	case err != nil:
 		nextTask.Status = models.TaskFailed
 		nextTask.Error = err.Error()
 		logger.Error(fmt.Sprintf("Task failed: %s - %v", nextTask.FileName, err))
-	} else {
+	default:
 		nextTask.Status = models.TaskCompleted
 		nextTask.Progress = 100
 		if nextTask.TotalBytes > 0 {
@@ -619,8 +663,9 @@ func (qm *QueueManager) processTask(nextTask *models.Task) {
 		}
 		logger.Info(fmt.Sprintf("Task completed: %s", nextTask.FileName))
 	}
+	nextTask.LocalFileExists = exists
+	qm.markDirty()
 	qm.mu.Unlock()
-	qm.saveState()
 
 	qm.trigger()
 }
@@ -634,17 +679,13 @@ func (qm *QueueManager) GetTasks() []*models.Task {
 	}
 	qm.mu.RUnlock()
 
+	// Finished tasks carry LocalFileExists from when they finished; Retry
+	// re-checks the file, so polling never stats the whole queue.
 	for _, copyTask := range snapshot {
-		// Only check if local file exists for states that actually need it (for Retry UI)
-		if copyTask.Status == models.TaskFailed || copyTask.Status == models.TaskCompleted {
-			fullPath := filepath.Join(qm.localDir, copyTask.FileName)
-			_, err := os.Stat(fullPath)
-			copyTask.LocalFileExists = (err == nil)
-		} else {
-			copyTask.LocalFileExists = true // Default for pending/running where we don't care to stat yet
+		if copyTask.Status != models.TaskFailed && copyTask.Status != models.TaskCompleted {
+			copyTask.LocalFileExists = true
 		}
 	}
-
 	return snapshot
 }
 
@@ -705,12 +746,14 @@ func (qm *QueueManager) ControlTask(id string, action string) (bool, error) {
 			case "pause":
 				if t.Status == models.TaskPending {
 					t.Status = models.TaskPaused
+					qm.markDirty()
 					return true, nil
 				}
 				return false, fmt.Errorf("task is not pending")
 			case "resume":
 				if t.Status == models.TaskPaused {
 					t.Status = models.TaskPending
+					qm.markDirty()
 					qm.trigger()
 					return true, nil
 				}
@@ -724,7 +767,7 @@ func (qm *QueueManager) ControlTask(id string, action string) (bool, error) {
 					// but we also remove it immediately so it disappears from UI.
 				}
 				qm.tasks = append(qm.tasks[:i], qm.tasks[i+1:]...)
-				qm.saveStateLocked()
+				qm.markDirty()
 				qm.trigger()
 				return true, nil
 			case "retry":
@@ -739,7 +782,7 @@ func (qm *QueueManager) ControlTask(id string, action string) (bool, error) {
 					t.Progress = 0
 					t.BytesUploaded = 0
 					t.StartedAt = nil
-					qm.saveStateLocked()
+					qm.markDirty()
 					qm.trigger()
 					return true, nil
 				}
@@ -767,7 +810,7 @@ func (qm *QueueManager) ControlTask(id string, action string) (bool, error) {
 			}
 		}
 		if found {
-			qm.saveStateLocked()
+			qm.markDirty()
 			qm.trigger()
 		}
 		return true, nil
@@ -781,7 +824,7 @@ func (qm *QueueManager) ControlTask(id string, action string) (bool, error) {
 			}
 		}
 		qm.tasks = active
-		qm.saveStateLocked()
+		qm.markDirty()
 		qm.trigger()
 		return true, nil
 	}

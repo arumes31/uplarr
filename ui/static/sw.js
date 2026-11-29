@@ -1,4 +1,4 @@
-const CACHE_NAME = 'uplarr-cache-v10';
+const CACHE_NAME = 'uplarr-cache-v11';
 const OFFLINE_URL = '/static/offline.html';
 const ASSETS = [
     '/static/style.css',

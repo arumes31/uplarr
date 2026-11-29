@@ -18,15 +18,11 @@ import (
 func TestCoverageFlat(t *testing.T) {
 	oldMkdir := OsMkdirAll
 	oldOpenRoot := OsOpenRoot
-	oldEval := FilepathEvalSymlinks
-	oldAbs := FilepathAbs
 	oldReadFile := StaticAssetsReadFile
 	oldNewSFTP := NewSFTPClient
 	defer func() {
 		OsMkdirAll = oldMkdir
 		OsOpenRoot = oldOpenRoot
-		FilepathEvalSymlinks = oldEval
-		FilepathAbs = oldAbs
 		StaticAssetsReadFile = oldReadFile
 		NewSFTPClient = oldNewSFTP
 	}()
@@ -65,28 +61,7 @@ func TestCoverageFlat(t *testing.T) {
 
 	// 4. Files Handler (159-218)
 	mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/files?path=.", nil))
-	FilepathAbs = func(p string) (string, error) {
-		if p == config.LocalDir {
-			return "", errors.New("f")
-		}
-		return oldAbs(p)
-	}
-	mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/files", nil))
-	FilepathAbs = func(p string) (string, error) {
-		if strings.Contains(p, "fail") {
-			return "", errors.New("f")
-		}
-		return oldAbs(p)
-	}
-	mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/files?path=fail", nil))
-	FilepathAbs = func(p string) (string, error) {
-		if strings.Contains(p, "trav") {
-			return "/o", nil
-		}
-		return oldAbs(p)
-	}
-	mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/files?path=trav", nil))
-	FilepathAbs = oldAbs
+	mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/files?path=../trav", nil))
 	OsOpenRoot = func(n string) (Root, error) { return nil, errors.New("f") }
 	mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/files", nil))
 	OsOpenRoot = func(n string) (Root, error) {
@@ -103,45 +78,12 @@ func TestCoverageFlat(t *testing.T) {
 
 	// 5. Action Handler (233-310)
 	mux.ServeHTTP(httptest.NewRecorder(), newJSONRequest("POST", "/api/files/action", strings.NewReader("!")))
-	FilepathAbs = func(p string) (string, error) {
-		if p == config.LocalDir {
-			return "", errors.New("f")
-		}
-		return oldAbs(p)
-	}
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONRequest("POST", "/api/files/action", strings.NewReader(`{"action":"mkdir","path":"a"}`)))
-	FilepathAbs = oldAbs
-	FilepathEvalSymlinks = func(p string) (string, error) { return "", errors.New("f") }
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONRequest("POST", "/api/files/action", strings.NewReader(`{"action":"mkdir","path":"a"}`)))
-	FilepathEvalSymlinks = oldEval
-	FilepathAbs = func(p string) (string, error) {
-		if strings.Contains(p, "o") {
-			return "/o", nil
-		}
-		return oldAbs(p)
-	}
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONRequest("POST", "/api/files/action", strings.NewReader(`{"action":"mkdir","path":"o"}`)))
-	FilepathAbs = oldAbs
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONRequest("POST", "/api/files/action", strings.NewReader(`{"action":"mkdir","path":"../o"}`)))
 	mux.ServeHTTP(httptest.NewRecorder(), newJSONRequest("POST", "/api/files/action", strings.NewReader(`{"action":"delete","path":"."}`)))
 	OsOpenRoot = func(n string) (Root, error) { return nil, errors.New("f") }
 	mux.ServeHTTP(httptest.NewRecorder(), newJSONRequest("POST", "/api/files/action", strings.NewReader(`{"action":"mkdir","path":"a"}`)))
 	OsOpenRoot = oldOpenRoot
 	mux.ServeHTTP(httptest.NewRecorder(), newJSONRequest("POST", "/api/files/action", strings.NewReader(`{"action":"rename","path":"a","new_name":""}`)))
-	FilepathAbs = func(p string) (string, error) {
-		if strings.Contains(p, "f") {
-			return "", errors.New("f")
-		}
-		return oldAbs(p)
-	}
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONRequest("POST", "/api/files/action", strings.NewReader(`{"action":"rename","path":"a","new_name":"f"}`)))
-	FilepathAbs = func(p string) (string, error) {
-		if strings.Contains(p, "r") {
-			return "/o", nil
-		}
-		return oldAbs(p)
-	}
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONRequest("POST", "/api/files/action", strings.NewReader(`{"action":"rename","path":"a","new_name":"r"}`)))
-	FilepathAbs = oldAbs
 	OsOpenRoot = func(n string) (Root, error) {
 		return &MockRoot{MkdirAllFunc: func(p string, perm os.FileMode) error { return errors.New("f") }, CloseFunc: func() error { return nil }}, nil
 	}
@@ -214,7 +156,7 @@ func TestCoverageFlat(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tempDir, "real.txt"), []byte("d"), 0644); err != nil {
 		t.Fatalf("Failed to write fixture: %v", err)
 	}
-	qm.AddTask("real.txt", models.UploadRequest{})
+	_ = qm.AddTasks([]string{"real.txt"}, models.UploadRequest{})
 	taskID := qm.GetTasks()[len(qm.GetTasks())-1].ID
 	mux.ServeHTTP(httptest.NewRecorder(), newJSONRequest("POST", "/api/queue", strings.NewReader(`{"id":"`+taskID+`","action":"pause"}`)))
 	mux.ServeHTTP(httptest.NewRecorder(), newJSONRequest("POST", "/api/queue", strings.NewReader(`{"id":"`+taskID+`","action":"invalid"}`)))
@@ -223,8 +165,6 @@ func TestCoverageFlat(t *testing.T) {
 	// 8. Wrappers (44-64)
 	fs := DefaultFS
 	_ = fs.MkdirAll(filepath.Join(tempDir, "w"), 0750)
-	_, _ = fs.EvalSymlinks(tempDir)
-	_, _ = fs.Abs(".")
 	_, _ = fs.ReadFile("static/index.html")
 	_, _ = fs.OpenRoot("/none")
 	r, err := fs.OpenRoot(tempDir)

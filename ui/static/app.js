@@ -1384,11 +1384,16 @@ document.addEventListener('DOMContentLoaded', () => {
         return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
     };
 
+    let lastQueueBody = '';
     const fetchQueue = async () => {
         try {
             const res = await fetch('/api/queue');
             if (res.status === 401) return handleAuthFailure('fetchQueue', 401);
-            const tasks = await res.json();
+            // Polled every second: skip rebuilding the table when nothing changed.
+            const body = await res.text();
+            if (body === lastQueueBody) return;
+            lastQueueBody = body;
+            const tasks = JSON.parse(body);
             
             let activeBytesSum = 0;
             queueBody.innerHTML = '';

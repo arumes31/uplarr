@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"uplarr/internal/logger"
 
@@ -192,11 +193,15 @@ func dialSSH(addr string, config *ssh.ClientConfig) (*ssh.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The dialer timeout only covers TCP connect. Bound the SSH handshake too,
+	// or a host that accepts the connection but never speaks SSH blocks forever.
+	_ = conn.SetDeadline(time.Now().Add(config.Timeout))
 	c, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
+	_ = conn.SetDeadline(time.Time{})
 	return ssh.NewClient(c, chans, reqs), nil
 }
 
