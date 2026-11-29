@@ -76,13 +76,13 @@ func TestUploadIntegrityAcrossPacketSizes(t *testing.T) {
 			// Landing under the final name matters on its own: the upload closes
 			// its remote handle before renaming, and a Windows-hosted SFTP server
 			// refuses to rename a file that still has one open. Asserting the
-			// final name (never the .tmp) keeps that ordering from regressing.
+			// final name (never the partial file) keeps that ordering from regressing.
 			dstPath := filepath.Join(remoteDir, "payload.bin")
 			info, err := os.Stat(dstPath)
 			if err != nil {
 				t.Fatalf("uploaded file missing at final name: %v", err)
 			}
-			if _, err := os.Stat(dstPath + ".tmp"); err == nil {
+			if _, err := os.Stat(dstPath + PartialSuffix); err == nil {
 				t.Error("temp file still present; rename did not replace it")
 			}
 			if info.Size() != int64(len(payload)) {

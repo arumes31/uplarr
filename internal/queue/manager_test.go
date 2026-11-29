@@ -683,9 +683,9 @@ func TestQueueManager_RejectsSameRemoteTarget(t *testing.T) {
 	if err := qm.AddTasks([]string{"2026/IMG_0001.jpg"}, models.UploadRequest{RemoteDir: "/upload", Host: "server-c"}); err != nil {
 		t.Fatalf("same path on a different server was refused: %v", err)
 	}
-	// A file named like another upload's partial file must not share it.
-	if err := qm.AddTasks([]string{"clip.tmp", "clip"}, models.UploadRequest{RemoteDir: "/tmpcase"}); err == nil {
-		t.Fatal("clip.tmp and clip were accepted together; clip's partial file is clip.tmp")
+	// A partial-file name can never be queued as a finished upload.
+	if err := qm.AddTasks([]string{"clip" + sftpclient.PartialSuffix}, models.UploadRequest{RemoteDir: "/tmpcase"}); err == nil {
+		t.Fatal("a file with the partial-upload suffix was accepted")
 	}
 }
 
@@ -714,5 +714,24 @@ func TestQueueManager_CorruptStateIsKept(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(statePath); !strings.Contains(string(got), "a.txt") {
 		t.Fatalf("new state was not saved: %q", got)
+	}
+}
+
+// A task queued by an older version under a now-reserved name must not run:
+// its upload could land on another file's partial.
+func TestQueueManager_RestoredReservedNameIsFailed(t *testing.T) {
+	configDir := t.TempDir()
+	state := `{"tasks":[{"task":{"id":"1","file_name":"clip` + sftpclient.PartialSuffix + `","status":"Pending"},"config":{}}],"max_concurrent":1}`
+	if err := os.WriteFile(filepath.Join(configDir, ".queue_state.json"), []byte(state), 0600); err != nil {
+		t.Fatal(err)
+	}
+	qm := queue.NewQueueManager(t.TempDir(), configDir)
+	defer qm.Shutdown()
+	got := qm.GetTasks()
+	if len(got) != 1 || got[0].Status != models.TaskFailed || got[0].Error == "" {
+		t.Fatalf("restored reserved-name task = %+v, want Failed with an error", got)
+	}
+	if _, err := qm.ControlTask("1", "retry"); err == nil {
+		t.Fatal("retry of a reserved-name task was accepted")
 	}
 }

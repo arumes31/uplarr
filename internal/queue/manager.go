@@ -346,6 +346,11 @@ func (qm *QueueManager) loadState() {
 		}
 		d.Task.Config = qm.openConfig(d)
 		legacyPlaintext = legacyPlaintext || (d.PasswordEnc == "" && d.Config.Password != "")
+		if sftpclient.IsReservedName(d.Task.FileName) && d.Task.Status != models.TaskCompleted {
+			// Queued by an older version before the name was reserved.
+			d.Task.Status = models.TaskFailed
+			d.Task.Error = fmt.Sprintf("file name contains %s, which is reserved for partial uploads; rename the file and queue it again", sftpclient.PartialSuffix)
+		}
 		switch d.Task.Status {
 		case models.TaskRunning:
 			d.Task.Status = models.TaskPending
@@ -483,42 +488,38 @@ func (qm *QueueManager) UpdateHostLimiter(host string, rateLimitKBps, minLimitKB
 
 // remoteTarget is the remote file a task writes, scoped to its server.
 // Uploads are flattened into the remote directory, so two tasks with the same
-// target would overwrite each other and share one .tmp file.
+// target would overwrite each other and share one partial file.
 func remoteTarget(cfg models.UploadRequest, remoteDir, fileName string) string {
 	name := path.Base(filepath.ToSlash(filepath.Clean(fileName)))
 	// Host names are case-insensitive: NAS.local and nas.local are one server.
 	return net.JoinHostPort(strings.ToLower(cfg.Host), strconv.Itoa(cfg.Port)) + path.Join(path.Clean(filepath.ToSlash(remoteDir)), name)
 }
 
-// reservedLocked maps every remote file (and its .tmp partial) that a queued,
-// running or still-finishing upload may write to that upload's file name.
+// reservedLocked maps every remote file that a queued, running or
+// still-finishing upload may write to that upload's file name.
 // skipID leaves one task out. Callers must hold qm.mu.
 func (qm *QueueManager) reservedLocked(skipID string) map[string]string {
 	taken := make(map[string]string)
 	for _, t := range qm.tasks {
 		if t.ID != skipID && (t.Status == models.TaskPending || t.Status == models.TaskRunning || t.Status == models.TaskPaused) {
 			target := remoteTarget(t.Config, t.RemoteDir, t.FileName)
-			taken[target], taken[target+".tmp"] = t.FileName, t.FileName
+			taken[target] = t.FileName
 		}
 	}
 	for id, a := range qm.activeTargets {
 		if id != skipID {
-			taken[a.target], taken[a.target+".tmp"] = a.name, a.name
+			taken[a.target] = a.name
 		}
 	}
 	return taken
 }
 
-// claimTarget reserves target and its .tmp partial in taken, or explains the
-// clash. Checking the .tmp name too keeps "clip.tmp" and "clip" apart: the
-// partial file of one must never be the final file of the other.
+// claimTarget reserves target in taken, or explains the clash.
 func claimTarget(taken map[string]string, target, name string) error {
-	for _, k := range []string{target, target + ".tmp"} {
-		if other, ok := taken[k]; ok {
-			return fmt.Errorf("%s and %s would both write %s on the server", other, name, k)
-		}
+	if other, ok := taken[target]; ok {
+		return fmt.Errorf("%s and %s would both write %s on the server", other, name, target)
 	}
-	taken[target], taken[target+".tmp"] = name, name
+	taken[target] = name
 	return nil
 }
 
@@ -534,6 +535,11 @@ func (qm *QueueManager) AddTasks(fileNames []string, config models.UploadRequest
 
 	taken := qm.reservedLocked("")
 	for _, fileName := range fileNames {
+		// Reserved for partial uploads, so a partial file is never also the
+		// finished upload of another file.
+		if sftpclient.IsReservedName(fileName) {
+			return fmt.Errorf("%s: file names containing %s are reserved for partial uploads", fileName, sftpclient.PartialSuffix)
+		}
 		if err := claimTarget(taken, remoteTarget(config, config.RemoteDir, fileName), fileName); err != nil {
 			return err
 		}
@@ -872,6 +878,9 @@ func (qm *QueueManager) ControlTask(id string, action string) (bool, error) {
 					if _, err := os.Stat(fullPath); err != nil {
 						return false, fmt.Errorf("local file no longer exists: %s", t.FileName)
 					}
+					if sftpclient.IsReservedName(t.FileName) {
+						return false, fmt.Errorf("%s: file name is reserved for partial uploads", t.FileName)
+					}
 					if err := claimTarget(qm.reservedLocked(t.ID), remoteTarget(t.Config, t.RemoteDir, t.FileName), t.FileName); err != nil {
 						return false, err
 					}
@@ -901,7 +910,7 @@ func (qm *QueueManager) ControlTask(id string, action string) (bool, error) {
 				if _, err := os.Stat(fullPath); err != nil {
 					continue // file missing, skip
 				}
-				if claimTarget(taken, remoteTarget(t.Config, t.RemoteDir, t.FileName), t.FileName) != nil {
+				if sftpclient.IsReservedName(t.FileName) || claimTarget(taken, remoteTarget(t.Config, t.RemoteDir, t.FileName), t.FileName) != nil {
 					continue // another upload writes the same remote file
 				}
 				t.Status = models.TaskPending
