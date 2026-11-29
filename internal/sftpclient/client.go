@@ -44,7 +44,8 @@ const defaultMaxPacket = 32768
 const maxPacketCeiling = 128 * 1024
 
 // PartialSuffix names the partial file an upload writes before renaming it to
-// the final name; the partial's checkpoint file adds checkpointSuffix. Local
+// the final name; the partial's checkpoint file adds checkpointSuffix and is
+// written before the partial, so it also marks the partial as Uplarr's. Local
 // files whose names contain PartialSuffix are never queued (IsReservedName),
 // so neither can ever be the finished upload of another file.
 const PartialSuffix = ".uplarr-part"
@@ -596,7 +597,7 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 		_, err := s.sftpClient.Stat(remotePath)
 		if err == nil {
 			return fmt.Errorf("remote file %s already exists and overwrite is disabled", fileName)
-		} else if !os.IsNotExist(err) && !strings.Contains(err.Error(), "file does not exist") {
+		} else if !isNotExist(err) {
 			// If it's a real error (not just missing), return it
 			return fmt.Errorf("failed to check remote file existence: %v", err)
 		}
@@ -622,12 +623,19 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 	var remoteFile SFTPFile
 	var startOffset int64
 
-	// Resume only from a checkpoint: the offset up to which an earlier attempt
-	// had every write acknowledged. Past it, concurrent writes may have left a
-	// gap, so those bytes are always sent again.
-	checkpoint := s.readCheckpoint(tempRemotePath)
+	// The checkpoint file marks a partial as Uplarr's and records the offset
+	// up to which an earlier attempt had every write acknowledged. Past it,
+	// concurrent writes may have left a gap, so those bytes are sent again.
+	checkpoint, cpState := s.readCheckpoint(tempRemotePath)
 	if remoteStat, statErr := s.sftpClient.Stat(tempRemotePath); statErr == nil {
-		if checkpoint > 0 && checkpoint <= remoteStat.Size() && checkpoint < localStat.Size() {
+		switch {
+		case cpState == checkpointMissing:
+			// Not a partial this app created (it always writes the checkpoint
+			// first), e.g. a finished file uploaded under that name by an
+			// older version. Never truncate it.
+			return fmt.Errorf("remote file %s exists and is not an Uplarr partial upload; move or delete it", path.Base(tempRemotePath))
+		case cpState == checkpointValid && checkpoint > 0 && checkpoint <= remoteStat.Size() &&
+			remoteStat.Size() <= localStat.Size() && checkpoint < localStat.Size():
 			logger.Info(fmt.Sprintf("Partial file found (%d bytes, %d confirmed). Attempting to resume...", remoteStat.Size(), checkpoint))
 			if rf, errOpen := s.sftpClient.OpenFile(tempRemotePath, os.O_RDWR); errOpen != nil {
 				logger.Error(fmt.Sprintf("Failed to open remote file for resume: %v", errOpen))
@@ -645,7 +653,7 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 				startOffset = checkpoint
 				logger.Info(fmt.Sprintf("Verified prefix matches. Resuming from checkpoint %d", startOffset))
 			}
-		} else {
+		default:
 			logger.Info(fmt.Sprintf("Partial file %s has no usable checkpoint, restarting from zero.", tempRemotePath))
 		}
 	}
@@ -655,12 +663,10 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 		if _, err := localFile.Seek(0, io.SeekStart); err != nil {
 			return fmt.Errorf("failed to rewind local file: %v", err)
 		}
-		// Drop a stale checkpoint before rewriting: it must never describe
-		// bytes of this new attempt.
-		if checkpoint > 0 {
-			if err := s.sftpClient.Remove(tempRemotePath + checkpointSuffix); err != nil {
-				return fmt.Errorf("failed to remove stale checkpoint: %v", err)
-			}
+		// Claim the partial and invalidate any earlier checkpoint before a
+		// single byte is rewritten; if that fails, do not touch the partial.
+		if err := s.writeCheckpoint(tempRemotePath, 0); err != nil {
+			return fmt.Errorf("failed to reset resume checkpoint: %v", err)
 		}
 		remoteFile, err = s.sftpClient.Create(tempRemotePath)
 		if err != nil {
@@ -837,23 +843,39 @@ func (s *SFTPClient) writeCheckpoint(partial string, n int64) error {
 	return err
 }
 
-// readCheckpoint returns the recorded safe resume offset, or 0 when there is
-// none or it cannot be read.
-func (s *SFTPClient) readCheckpoint(partial string) int64 {
+type checkpointState int
+
+const (
+	checkpointMissing    checkpointState = iota // confirmed absent
+	checkpointUnreadable                        // present or unknown, but unusable
+	checkpointValid
+)
+
+// readCheckpoint returns the recorded safe resume offset and whether it could
+// be used. Only a confirmed "does not exist" counts as missing.
+func (s *SFTPClient) readCheckpoint(partial string) (int64, checkpointState) {
 	f, err := s.sftpClient.OpenFile(partial+checkpointSuffix, os.O_RDONLY)
 	if err != nil {
-		return 0
+		if isNotExist(err) {
+			return 0, checkpointMissing
+		}
+		return 0, checkpointUnreadable
 	}
 	defer func() { _ = f.Close() }()
 	b, err := io.ReadAll(io.LimitReader(f, 32))
 	if err != nil {
-		return 0
+		return 0, checkpointUnreadable
 	}
 	n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
 	if err != nil || n < 0 {
-		return 0
+		return 0, checkpointUnreadable
 	}
-	return n
+	return n, checkpointValid
+}
+
+// isNotExist reports a missing remote file across SFTP server dialects.
+func isNotExist(err error) bool {
+	return os.IsNotExist(err) || strings.Contains(err.Error(), "file does not exist")
 }
 
 func (s *SFTPClient) startLatencySampler(ctx context.Context) {

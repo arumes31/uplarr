@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"os"
 	"path/filepath"
-	"strconv"
 	"testing"
 )
 
@@ -14,7 +13,7 @@ const mib = 1024 * 1024
 // resumeCase writes a random local file plus an optional remote partial
 // (derived from the payload) and checkpoint, uploads through the real
 // in-process SFTP server, and checks the result byte for byte.
-func resumeCase(t *testing.T, size int, partial func(payload []byte) []byte, checkpoint int64) {
+func resumeCase(t *testing.T, size int, partial func(payload []byte) []byte, checkpoint string) {
 	t.Helper()
 	localDir, remoteDir := t.TempDir(), t.TempDir()
 	payload := make([]byte, size)
@@ -31,8 +30,8 @@ func resumeCase(t *testing.T, size int, partial func(payload []byte) []byte, che
 			t.Fatal(err)
 		}
 	}
-	if checkpoint > 0 {
-		if err := os.WriteFile(dst+PartialSuffix+checkpointSuffix, []byte(strconv.FormatInt(checkpoint, 10)), 0600); err != nil {
+	if checkpoint != "" {
+		if err := os.WriteFile(dst+PartialSuffix+checkpointSuffix, []byte(checkpoint), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -73,13 +72,48 @@ func withGap(n, from, to int) func([]byte) []byte {
 // A gap past the checkpoint (where unacknowledged writes were in flight) must
 // be rewritten, however far from the end it is.
 func TestResumeRewritesPastCheckpoint(t *testing.T) {
-	resumeCase(t, 12*mib+77, withGap(10*mib, 3*mib, 4*mib), 2*mib)
+	resumeCase(t, 12*mib+77, withGap(10*mib, 3*mib, 4*mib), "2097152")
 }
 
-// Without a checkpoint nothing in the partial is trusted, even if its prefix
-// matches.
-func TestResumeWithoutCheckpointRestarts(t *testing.T) {
-	resumeCase(t, 12*mib+77, withGap(10*mib, 7*mib, 8*mib), 0)
+// An unreadable checkpoint means nothing in the partial is trusted, even if
+// its prefix matches.
+func TestResumeWithUnusableCheckpointRestarts(t *testing.T) {
+	resumeCase(t, 12*mib+77, withGap(10*mib, 7*mib, 8*mib), "garbage")
+}
+
+// A partial larger than the (since shrunk) source cannot be resumed: its old
+// tail would never be overwritten.
+func TestResumeRestartsWhenPartialExceedsSource(t *testing.T) {
+	longer := func(p []byte) []byte { return append(append([]byte(nil), p...), make([]byte, mib)...) }
+	resumeCase(t, 3*mib, longer, "2097152")
+}
+
+// A file under the partial name without a checkpoint was not created by an
+// upload (e.g. a finished file from an older version). It must be left alone.
+func TestForeignPartialIsNotTruncated(t *testing.T) {
+	localDir, remoteDir := t.TempDir(), t.TempDir()
+	src := filepath.Join(localDir, "clip")
+	if err := os.WriteFile(src, []byte("new data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const foreignContent = "a finished file from an older version"
+	foreign := filepath.Join(remoteDir, "clip"+PartialSuffix)
+	if err := os.WriteFile(foreign, []byte(foreignContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+	port, cleanup := startMockSFTPServer(t, "user1", "pass1", remoteDir)
+	defer cleanup()
+	client := SFTPClient{Host: "127.0.0.1", Port: port, User: "user1", Password: "pass1", SkipHostKeyVerification: true, RemoteDir: "."}
+	if err := client.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.UploadFile(context.Background(), src); err == nil {
+		t.Fatal("upload overwrote a file it does not own")
+	}
+	if got, _ := os.ReadFile(foreign); string(got) != foreignContent {
+		t.Fatalf("foreign file was changed: %q", got)
+	}
 }
 
 // A partial from another file is detected by its prefix; the restart must
@@ -90,12 +124,12 @@ func TestResumeMismatchRestartsFromZero(t *testing.T) {
 		_, _ = rand.Read(p)
 		return p
 	}
-	resumeCase(t, 5*mib+3, other, 2*mib)
+	resumeCase(t, 5*mib+3, other, "2097152")
 }
 
 // A checkpoint beyond the partial's size is not trusted.
 func TestResumeIgnoresCheckpointPastPartial(t *testing.T) {
-	resumeCase(t, 5*mib, withGap(2*mib, 0, 0), 4*mib)
+	resumeCase(t, 5*mib, withGap(2*mib, 0, 0), "4194304")
 }
 
 // Multi-segment uploads write checkpoints along the way and clean them up.
@@ -103,7 +137,7 @@ func TestSegmentedUploadIsExact(t *testing.T) {
 	old := checkpointEvery
 	checkpointEvery = 1 * mib
 	t.Cleanup(func() { checkpointEvery = old })
-	resumeCase(t, 5*mib+123, nil, 0)
+	resumeCase(t, 5*mib+123, nil, "")
 }
 
 func TestIsReservedName(t *testing.T) {

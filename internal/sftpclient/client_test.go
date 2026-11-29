@@ -109,6 +109,11 @@ type mockSFTPClient struct {
 }
 
 func (m *mockSFTPClient) Create(path string) (SFTPFile, error) {
+	// Checkpoint files are exercised against the real in-process server
+	// (resume_test.go); mocks model only the data file.
+	if strings.HasSuffix(path, checkpointSuffix) {
+		return &mockSFTPFile{}, nil
+	}
 	if m.createFunc != nil {
 		return m.createFunc(path)
 	}
