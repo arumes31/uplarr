@@ -15,11 +15,14 @@ var osOpen = func(name string) (File, error) {
 
 var osRemove = os.Remove
 
+var osStat = os.Stat
+
 func pathSource(localPath string) localSource {
 	return localSource{
 		path:   localPath,
 		open:   func() (File, error) { return osOpen(localPath) },
 		remove: func() error { return osRemove(localPath) },
+		stat:   func() (os.FileInfo, error) { return osStat(localPath) },
 	}
 }
 

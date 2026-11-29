@@ -9,25 +9,40 @@ import (
 	"testing"
 )
 
-// growingFile reports a larger size from its growAt-th Stat on, like a source
-// that is still being written while it uploads.
-type growingFile struct {
-	*os.File
-	stats  int
-	growAt int // the first Stat call (1-based) that sees the larger size
-}
-
 type grownInfo struct{ os.FileInfo }
 
 func (g grownInfo) Size() int64 { return g.FileInfo.Size() + 1 }
 
-func (g *growingFile) Stat() (os.FileInfo, error) {
-	g.stats++
-	fi, err := g.File.Stat()
-	if err != nil || g.stats < g.growAt {
-		return fi, err
+// growOnStat makes the by-name lookup of the source report a larger file from
+// its n-th call on, like a source that is still being written.
+func growOnStat(t *testing.T, n int) {
+	t.Helper()
+	calls := 0
+	old := osStat
+	osStat = func(name string) (os.FileInfo, error) {
+		calls++
+		fi, err := old(name)
+		if err != nil || calls < n {
+			return fi, err
+		}
+		return grownInfo{fi}, nil
 	}
-	return grownInfo{fi}, nil
+	t.Cleanup(func() { osStat = old })
+}
+
+func newMockUploader(statSize int64) *SFTPClient {
+	return &SFTPClient{
+		RemoteDir: "/upload", Overwrite: true, DeleteAfterVerify: true,
+		sftpClient: &mockSFTPClient{
+			statFunc: func(p string) (os.FileInfo, error) {
+				if statSize < 0 {
+					return nil, os.ErrNotExist
+				}
+				return &mockFileInfo{size: statSize}, nil
+			},
+			createFunc: func(string) (SFTPFile, error) { return &mockSFTPFile{}, nil },
+		},
+	}
 }
 
 // A source that changes during the upload must not be published or deleted:
@@ -37,29 +52,62 @@ func TestUploadRejectsSourceChangedDuringTransfer(t *testing.T) {
 	if err := os.WriteFile(src, []byte("first part"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	oldOpen := osOpen
-	osOpen = func(name string) (File, error) {
-		f, err := os.Open(filepath.Clean(name))
-		if err != nil {
-			return nil, err
-		}
-		return &growingFile{File: f, growAt: 2}, nil
-	}
-	t.Cleanup(func() { osOpen = oldOpen })
-
-	client := &SFTPClient{
-		RemoteDir: "/upload", Overwrite: true, DeleteAfterVerify: true,
-		sftpClient: &mockSFTPClient{
-			statFunc:   func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
-			createFunc: func(string) (SFTPFile, error) { return &mockSFTPFile{}, nil },
-		},
-	}
-	err := client.UploadFile(context.Background(), src)
+	growOnStat(t, 1) // the post-copy check sees the larger file
+	err := newMockUploader(-1).UploadFile(context.Background(), src)
 	if err == nil || !strings.Contains(err.Error(), "changed during upload") {
 		t.Fatalf("upload of a changing source = %v, want a 'changed during upload' error", err)
 	}
 	if _, err := os.Stat(src); err != nil {
 		t.Fatalf("source was deleted: %v", err)
+	}
+}
+
+// A source that changes after the pre-publish check but before deletion is
+// published (the server has a complete copy of what was read) but kept.
+func TestDeleteAfterVerifyKeepsSourceChangedAfterPublish(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "late.log")
+	if err := os.WriteFile(src, []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	growOnStat(t, 2) // post-copy check: unchanged; pre-delete check: grown
+	if err := newMockUploader(3).UploadFile(context.Background(), src); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	if _, err := os.Stat(src); err != nil {
+		t.Fatalf("source changed after publish was deleted: %v", err)
+	}
+}
+
+// Replacing the source by rename (how rsync and most editors write) while it
+// uploads leaves the old file open: its handle looks unchanged, but the new
+// version under the name was never sent and must survive.
+func TestUploadRejectsSourceReplacedByRename(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "clip")
+	if err := os.WriteFile(src, []byte("old version"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := newMockUploader(-1)
+	replaced := false
+	client.ProgressCallback = func(int64) {
+		if replaced {
+			return
+		}
+		replaced = true
+		tmp := filepath.Join(dir, "clip.new")
+		if err := os.WriteFile(tmp, []byte("new version"), 0600); err != nil {
+			t.Error(err)
+		}
+		if err := os.Rename(tmp, src); err != nil {
+			t.Skipf("cannot rename over an open file on this platform: %v", err)
+		}
+	}
+	err := client.UploadFile(context.Background(), src)
+	if err == nil || !strings.Contains(err.Error(), "changed during upload") {
+		t.Fatalf("upload of a replaced source = %v, want a 'changed during upload' error", err)
+	}
+	if got, _ := os.ReadFile(src); string(got) != "new version" {
+		t.Fatalf("replacement was lost: %q", got)
 	}
 }
 
@@ -95,37 +143,5 @@ func TestUnknownCheckpointDoesNotTruncatePartial(t *testing.T) {
 	}
 	if created {
 		t.Fatal("partial was truncated")
-	}
-}
-
-// A source that changes after the pre-publish check but before deletion is
-// published (the server has a complete copy of what was read) but kept.
-func TestDeleteAfterVerifyKeepsSourceChangedAfterPublish(t *testing.T) {
-	src := filepath.Join(t.TempDir(), "late.log")
-	if err := os.WriteFile(src, []byte("abc"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	oldOpen := osOpen
-	osOpen = func(name string) (File, error) {
-		f, err := os.Open(filepath.Clean(name))
-		if err != nil {
-			return nil, err
-		}
-		return &growingFile{File: f, growAt: 3}, nil // start, pre-publish: unchanged; pre-delete: grown
-	}
-	t.Cleanup(func() { osOpen = oldOpen })
-
-	client := &SFTPClient{
-		RemoteDir: "/upload", Overwrite: true, DeleteAfterVerify: true,
-		sftpClient: &mockSFTPClient{
-			statFunc:   func(string) (os.FileInfo, error) { return &mockFileInfo{size: 3}, nil },
-			createFunc: func(string) (SFTPFile, error) { return &mockSFTPFile{}, nil },
-		},
-	}
-	if err := client.UploadFile(context.Background(), src); err != nil {
-		t.Fatalf("upload: %v", err)
-	}
-	if _, err := os.Stat(src); err != nil {
-		t.Fatalf("source changed after publish was deleted: %v", err)
 	}
 }

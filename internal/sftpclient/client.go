@@ -3,6 +3,7 @@ package sftpclient
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -563,6 +564,9 @@ type localSource struct {
 	path   string
 	open   func() (File, error)
 	remove func() error
+	// stat looks the file up by name, so a file replaced by rename (as rsync
+	// does) is noticed even while the old one is still open.
+	stat func() (os.FileInfo, error)
 }
 
 func rootSource(root *os.Root, name string) localSource {
@@ -576,7 +580,15 @@ func rootSource(root *os.Root, name string) localSource {
 			return f, nil
 		},
 		remove: func() error { return root.Remove(name) },
+		stat:   func() (os.FileInfo, error) { return root.Stat(name) },
 	}
+}
+
+// sameSource reports whether the file now under the source's name is the
+// file that was read, unchanged.
+func sameSource(src localSource, read os.FileInfo) bool {
+	cur, err := src.stat()
+	return err == nil && os.SameFile(read, cur) && cur.Size() == read.Size() && cur.ModTime().Equal(read.ModTime())
 }
 
 func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
@@ -767,6 +779,16 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 		}
 		offset += n
 		if offset < localStat.Size() {
+			// Acknowledged is not durable: flush the segment to the server's
+			// disk first (fsync@openssh.com), so a server crash cannot keep a
+			// checkpoint whose data was lost. Servers without the extension
+			// still get checkpoints; that limit is documented.
+			if syncer, ok := remoteFile.(interface{ Sync() error }); ok {
+				if serr := syncer.Sync(); serr != nil && !isUnsupported(serr) {
+					logger.Warn(fmt.Sprintf("Could not flush %s, not recording a checkpoint: %v", tempRemotePath, serr))
+					continue
+				}
+			}
 			if cerr := s.writeCheckpoint(tempRemotePath, checkpointInfo{offset: offset, source: source}); cerr != nil {
 				// Only resume suffers: it restarts from the last good checkpoint.
 				logger.Warn(fmt.Sprintf("Could not record resume checkpoint for %s: %v", tempRemotePath, cerr))
@@ -777,12 +799,11 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 	duration := time.Since(startTime)
 	logger.Info(fmt.Sprintf("Uploaded %s -> %s (%d bytes) in %s", localPath, remotePath, localStat.Size(), duration))
 
-	// The copy sent exactly the size seen at the start. A source that grew or
-	// was rewritten meanwhile must not be published, let alone deleted.
-	if after, err := localFile.Stat(); err != nil {
-		return fmt.Errorf("failed to re-check local file: %v", err)
-	} else if after.Size() != localStat.Size() || !after.ModTime().Equal(localStat.ModTime()) {
-		return fmt.Errorf("local file changed during upload (size %d -> %d); it will be uploaded again", localStat.Size(), after.Size())
+	// The copy sent exactly the size seen at the start. A source that grew,
+	// was rewritten or was replaced meanwhile must not be published, let
+	// alone deleted.
+	if !sameSource(src, localStat) {
+		return fmt.Errorf("local file changed during upload; it will be uploaded again")
 	}
 
 	// Close the remote handle before verifying and renaming. A Windows-hosted
@@ -822,10 +843,7 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 	// has bytes the server does not, so it is kept.
 	// shortcut: a write in the instant between this check and the delete is
 	// not caught; closing that needs a portable exclusive file lock.
-	unchanged := false
-	if after, err := localFile.Stat(); err == nil {
-		unchanged = after.Size() == localStat.Size() && after.ModTime().Equal(localStat.ModTime())
-	}
+	unchanged := sameSource(src, localStat)
 
 	// Windows requires file to be closed before deletion
 	_ = localFile.Close()
@@ -918,6 +936,12 @@ func (s *SFTPClient) readCheckpoint(partial string) (checkpointInfo, checkpointS
 		return checkpointInfo{}, checkpointCorrupt
 	}
 	return cp, checkpointValid
+}
+
+// isUnsupported reports an SFTP "operation unsupported" status.
+func isUnsupported(err error) bool {
+	var se *sftp.StatusError
+	return errors.As(err, &se) && se.FxCode() == sftp.ErrSSHFxOpUnsupported
 }
 
 // isNotExist reports a missing remote file across SFTP server dialects.
