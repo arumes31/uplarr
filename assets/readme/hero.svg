@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360" role="img" aria-labelledby="title desc">
+  <title id="title">Uplarr</title>
+  <desc id="desc">Uplarr, a self-hosted web client that queues files from local storage and uploads them to SFTP servers. A local pane sends files to a remote pane through a queue.</desc>
+  <defs>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#818cf8"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="360" rx="24" fill="#0b1222"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+    <text x="64" y="104" fill="#38bdf8" font-size="20" font-weight="600" letter-spacing="3">SELF-HOSTED SFTP UPLOADER</text>
+    <text x="62" y="186" fill="#f1f5f9" font-size="76" font-weight="700">Uplarr</text>
+    <text x="64" y="236" fill="#cbd5e1" font-size="26">Browse local files, queue them, and upload</text>
+    <text x="64" y="270" fill="#cbd5e1" font-size="26">to any SFTP server from your browser.</text>
+    <text x="64" y="316" fill="#64748b" font-size="18" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">Go · single binary · Docker amd64/arm64</text>
+  </g>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18">
+    <!-- local pane -->
+    <rect x="690" y="64" width="190" height="232" rx="14" fill="#111a2e" stroke="#1e293b" stroke-width="2"/>
+    <text x="710" y="98" fill="#38bdf8" font-weight="700">LOCAL</text>
+    <rect x="708" y="116" width="154" height="34" rx="6" fill="#16223b"/>
+    <text x="720" y="139" fill="#e2e8f0">Movies/</text>
+    <rect x="708" y="160" width="154" height="34" rx="6" fill="#16223b" stroke="#38bdf8" stroke-width="2"/>
+    <text x="720" y="183" fill="#e2e8f0">Photos/</text>
+    <rect x="708" y="204" width="154" height="34" rx="6" fill="#16223b"/>
+    <text x="720" y="227" fill="#e2e8f0">Backups/</text>
+    <!-- transfer -->
+    <rect x="900" y="166" width="60" height="22" rx="11" fill="#16223b"/>
+    <rect x="900" y="166" width="40" height="22" rx="11" fill="url(#accent)"/>
+    <path d="M900 214 H952 M940 204 L954 214 L940 224" fill="none" stroke="#818cf8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- remote pane -->
+    <rect x="980" y="64" width="160" height="232" rx="14" fill="#111a2e" stroke="#1e293b" stroke-width="2"/>
+    <text x="998" y="98" fill="#818cf8" font-weight="700">REMOTE</text>
+    <text x="998" y="139" fill="#94a3b8">sftp://</text>
+    <rect x="996" y="160" width="128" height="34" rx="6" fill="#16223b"/>
+    <text x="1008" y="183" fill="#e2e8f0">Photos/</text>
+  </g>
+</svg>

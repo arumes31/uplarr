@@ -1,46 +1,30 @@
-<p align="center"><img src="ui/static/logo.png" alt="Uplarr Logo" width="200"></p>
-
-# Uplarr - GO SFTP Web Client
-
-
 <p align="center">
-  <img src="https://img.shields.io/badge/Go-stable-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go Version">
-  <img src="https://img.shields.io/badge/Docker-Multi--Arch-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker">
-  <img src="https://img.shields.io/github/actions/workflow/status/arumes31/uplarr/ci.yml?branch=main&style=for-the-badge&logo=github-actions&label=CI" alt="CI Status">
-  <img src="https://img.shields.io/github/v/release/arumes31/uplarr?style=for-the-badge&logo=github&color=blue" alt="Latest Release">
-  <img src="https://img.shields.io/badge/go%20report-A+-brightgreen.svg?style=for-the-badge" alt="Go Report Card">
-  <img src="https://goreportcard.com/badge/github.com/arumes31/uplarr" alt="Go Report Card (Real)">
-  <img src="https://img.shields.io/badge/Security-Gosec-brightgreen?style=for-the-badge&logo=shippable" alt="Security Scan">
-  <img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License">
+  <img src="assets/readme/hero.svg" width="100%" alt="Uplarr: browse local files, queue them, and upload to any SFTP server from your browser">
 </p>
 
-**Uplarr** is a high-performance, zero-bloat Go application designed to bridge the gap between local storage and remote SFTP servers. With a sleek modern Web GUI, real-time progress logging via SSE, and robust verification logic, Uplarr ensures your data moves safely and efficiently.
+<p align="center">
+  <a href="https://github.com/arumes31/uplarr/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/arumes31/uplarr/ci.yml?branch=main&style=for-the-badge&logo=github-actions&label=CI" alt="CI Status"></a>
+  <a href="https://github.com/arumes31/uplarr/releases"><img src="https://img.shields.io/github/v/release/arumes31/uplarr?style=for-the-badge&logo=github&color=blue" alt="Latest Release"></a>
+  <img src="https://img.shields.io/github/go-mod/go-version/arumes31/uplarr?style=for-the-badge&logo=go&logoColor=white" alt="Go Version">
+  <a href="https://github.com/arumes31/uplarr/pkgs/container/uplarr"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker"></a>
+  <a href="https://goreportcard.com/report/github.com/arumes31/uplarr"><img src="https://goreportcard.com/badge/github.com/arumes31/uplarr?style=for-the-badge" alt="Go Report Card"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License"></a>
+</p>
 
----
+<p align="center">
+  <a href="#-quick-start">Quick Start</a> ·
+  <a href="#️-configuration-environment-variables">Configuration</a> ·
+  <a href="#-security-notes">Security</a> ·
+  <a href="#-sftp-tuning">SFTP Tuning</a>
+</p>
 
-## 📊 System Architecture
+# Uplarr
 
-```mermaid
-graph TD
-    User([User]) <--> WebGUI[Modern Web GUI - Vanilla JS/CSS]
-    WebGUI <--> API[Go HTTP API]
-    
-    subgraph Backend [Go Backend - 1.27.3]
-        API <--> Broadcaster[SSE Log Broadcaster]
-        API <--> Queue[File Queue Manager]
-        Queue --> SFTP[SFTP Client - golang.org/x/crypto/ssh]
-        SFTP <--> Limiter[Rate Limiter - golang.org/x/time/rate]
-    end
-    
-    subgraph Storage
-        Local[(Local Storage /test_data)]
-        Remote[(Remote SFTP Server)]
-    end
-    
-    Queue <--> Local
-    SFTP <--> Remote
-    Broadcaster -- Push Updates --> User
-```
+**Uplarr** is a self-hosted Go web app for moving files from local storage to remote SFTP servers. Pick files in a dual-pane browser, queue them, and watch each transfer live — the queue survives restarts, and your data directory can stay mounted read-only.
+
+<p align="center">
+  <img src="assets/readme/interface.png" width="100%" alt="Uplarr web interface: local and remote file panes, transfer queue, SFTP connection form and live log">
+</p>
 
 ---
 
@@ -55,44 +39,31 @@ graph TD
 - 📉 **Compact View Mode**: Toggleable high-density interface for managing large file structures with horizontal layout optimization.
 - 📡 **Real-time SSE Logs**: Integrated Server-Sent Events (SSE) provide live terminal-style feedback for all operations.
 - 🔐 **Encrypted Storage**: Settings saved in the browser are AES-GCM encrypted with secure master-key management, and SFTP passwords in the server-side queue state are AES-GCM encrypted at rest.
-- 🤖 **Automated CI/CD**: Pushes to `main` trigger automated semantic versioning and cross-platform builds.
-- 🐳 **Enterprise Ready**: Multi-arch Docker images (`amd64`, `arm64`) and automated security scanning via GitHub Container Registry.
+- 🐳 **Multi-arch Images**: `amd64` and `arm64` images on the GitHub Container Registry.
 
 ---
 
-## 📸 Interface Preview
-
-> [!TIP]
-> The interface is designed to be fully responsive and works beautifully on mobile or desktop.
-
-| Feature | Description |
-| :--- | :--- |
-| **File Browser** | Interactive list with checkboxes for batch queuing. |
-| **Config Panel** | Secure form for credential and host management. |
-| **Log Terminal** | Real-time scrollable window for process auditing. |
-
----
-
-## 🛠 Quick Start
+## 🚀 Quick Start
 
 ### Using Docker (Recommended)
 
-Uplarr now provides automated multi-arch builds (`amd64`, `arm64`) via the GitHub Container Registry.
-
 ```bash
-docker pull ghcr.io/arumes31/uplarr:latest
-
 docker run -d \
   -p 8080:8080 \
-  -v /your/local/data:/root/test_data \
+  -e LOCAL_DIR=/data \
+  -e CONFIG_DIR=/config \
+  -v /your/local/data:/data:ro \
+  -v uplarr_config:/config \
   --name uplarr \
   ghcr.io/arumes31/uplarr:latest
 ```
 
+> [!NOTE]
+> Without `AUTH_PASSWORD`, a random Web UI password is generated on first start. Read it from the log (`docker logs uplarr`) or with `docker exec uplarr cat /config/.auth_password`.
+
 ### Using Docker Compose
 
 For a complete production-ready setup using the GitHub Container Registry image, see the [docker-compose.ghcr.yml](docker-compose.ghcr.yml) example.
-The project is configured to automatically increment versions and push images to GHCR on every push to `main`.
 
 Quick setup: `docker compose -f docker-compose.ghcr.yml up -d`
 
@@ -116,18 +87,43 @@ volumes:
   uplarr_config:
 ```
 
-
 Run with: `docker compose up -d`
 
 ### Local Development
 
-1. **Prerequisites**: Go 1.27.3+ installed.
+1. **Prerequisites**: Go 1.27.4+ installed.
 2. **Install & Run**:
    ```bash
    go mod download
    go run ./cmd/uplarr
    ```
 3. **Access**: Open [http://localhost:8080](http://localhost:8080).
+
+---
+
+## 📊 How It Works
+
+```mermaid
+graph TD
+    User([User]) <--> WebGUI[Modern Web GUI - Vanilla JS/CSS]
+    WebGUI <--> API[Go HTTP API]
+    
+    subgraph Backend [Go Backend]
+        API <--> Broadcaster[SSE Log Broadcaster]
+        API <--> Queue[File Queue Manager]
+        Queue --> SFTP[SFTP Client - golang.org/x/crypto/ssh]
+        SFTP <--> Limiter[Rate Limiter - golang.org/x/time/rate]
+    end
+    
+    subgraph Storage
+        Local[(Local Storage /test_data)]
+        Remote[(Remote SFTP Server)]
+    end
+    
+    Queue <--> Local
+    SFTP <--> Remote
+    Broadcaster -- Push Updates --> User
+```
 
 ---
 
@@ -218,25 +214,24 @@ first — an oversized packet is the more likely culprit, and it presents as an
 unhelpful mid-transfer disconnect rather than a clear error.
 
 ---
-
-## 🧪 Testing & Quality
-
-Uplarr maintains **97.9% code coverage**, ensuring every critical path is verified.
+## 🧪 Testing
 
 ```bash
-# Run full suite
-go test -v ./...
+# Run the full suite
+go test ./...
 
-# View coverage report
+# View a coverage report
 go test -coverprofile=coverage.out ./...
 go tool cover -html=coverage.out
 ```
+
+CI runs the suite with the race detector on code changes to `main` and uploads coverage to Codecov.
 
 ---
 
 ## 🤝 Contributing
 
-We welcome contributions! Please follow our streamlined workflow:
+Contributions are welcome:
 
 1. Fork the Project.
 2. Create a Feature Branch (`git checkout -b feature/AmazingFeature`).
