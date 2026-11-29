@@ -349,7 +349,7 @@ func (qm *QueueManager) loadState() {
 		if sftpclient.IsReservedName(d.Task.FileName) && d.Task.Status != models.TaskCompleted {
 			// Queued by an older version before the name was reserved.
 			d.Task.Status = models.TaskFailed
-			d.Task.Error = "file name is reserved for partial uploads (" + sftpclient.PartialSuffix + ")"
+			d.Task.Error = fmt.Sprintf("file name contains %s, which is reserved for partial uploads; rename the file and queue it again", sftpclient.PartialSuffix)
 		}
 		switch d.Task.Status {
 		case models.TaskRunning:
