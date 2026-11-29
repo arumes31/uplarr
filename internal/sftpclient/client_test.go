@@ -827,7 +827,7 @@ func TestSFTPClient_UploadResumeMismatch(t *testing.T) {
 	createdNew := false
 	mockC := &mockSFTPClient{
 		statFunc: func(path string) (os.FileInfo, error) {
-			if strings.HasSuffix(path, ".tmp") {
+			if strings.HasSuffix(path, PartialSuffix) {
 				return &mockFileInfo{size: int64(len(remoteContent))}, nil
 			}
 			return nil, os.ErrNotExist

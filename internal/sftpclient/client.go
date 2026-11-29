@@ -43,6 +43,11 @@ const defaultMaxPacket = 32768
 // the server drops the connection.
 const maxPacketCeiling = 128 * 1024
 
+// PartialSuffix names the partial file an upload writes before renaming it to
+// the final name. Files with this suffix are never queued, so a partial file
+// can never be the finished upload of another file.
+const PartialSuffix = ".uplarr-part"
+
 // tunable returns an env-provided int within [lo,hi], or fallback. An invalid
 // value warns and falls back rather than failing the connection, so a typo in a
 // compose file cannot take transfers down.
@@ -253,6 +258,10 @@ type SFTPClient struct {
 	Limiter          *Limiter
 	sshClient        *ssh.Client
 	sftpClient       SFTPClientInterface
+	// writeWindow is the most data pkg/sftp keeps in flight per file
+	// (maxPacket * maxRequests). Only the last writeWindow bytes of an
+	// interrupted partial file can contain a gap.
+	writeWindow int64
 }
 
 // progressReader is the outermost reader handed to pkg/sftp. It stops the
@@ -364,6 +373,7 @@ func (s *SFTPClient) Connect() error {
 
 	maxPacket := tunable("UPLARR_SFTP_MAX_PACKET", defaultMaxPacket, 1024, maxPacketCeiling)
 	maxRequests := tunable("UPLARR_SFTP_MAX_REQUESTS", DefaultMaxConcurrentRequestsPerFile, 1, 1024)
+	s.writeWindow = int64(maxPacket) * int64(maxRequests)
 	logger.Info(fmt.Sprintf("SFTP transport: maxPacket=%d bytes, maxRequests=%d, concurrentWrites=true", maxPacket, maxRequests))
 
 	sftpClient, err := sftp.NewClient(client,
@@ -569,7 +579,7 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 		return err
 	}
 
-	tempRemotePath := remotePath + ".tmp"
+	tempRemotePath := remotePath + PartialSuffix
 	logger.Info(fmt.Sprintf("Copying file from %s -> %s", localPath, remotePath))
 
 	// Check if file exists and handle overwrite
@@ -632,14 +642,32 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 					}
 				}
 
+				// With concurrent writes, a transfer that failed or was killed
+				// can leave a gap: a later write landed after an earlier one
+				// was lost. Such a gap can only lie within the last
+				// writeWindow bytes, so resume that far back and rewrite them.
+				window := s.writeWindow
+				if window <= 0 {
+					window = int64(defaultMaxPacket) * DefaultMaxConcurrentRequestsPerFile
+				}
+				safeOffset := remoteStat.Size() - window
+				if match && safeOffset <= 0 {
+					logger.Info(fmt.Sprintf("Partial file %s is within one write window, restarting from zero.", tempRemotePath))
+					match = false
+					_ = rf.Close()
+				} else if !match {
+					logger.Warn(fmt.Sprintf("Partial file content mismatch for %s, restarting from zero.", tempRemotePath))
+					_ = rf.Close()
+				}
+
 				if match {
-					offset, errSeek := rf.Seek(0, io.SeekEnd)
+					offset, errSeek := rf.Seek(safeOffset, io.SeekStart)
 					if errSeek == nil {
 						_, errLSeek := localFile.Seek(offset, io.SeekStart)
 						if errLSeek == nil {
 							remoteFile = rf
 							startOffset = offset
-							logger.Info(fmt.Sprintf("Verified prefix matches. Resuming from offset %d", startOffset))
+							logger.Info(fmt.Sprintf("Verified prefix matches. Resuming from offset %d (rewound %d bytes to rewrite any gap)", startOffset, remoteStat.Size()-startOffset))
 						} else {
 							logger.Error(fmt.Sprintf("Failed to seek local file: %v", errLSeek))
 							_ = rf.Close()
@@ -648,11 +676,9 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 						logger.Error(fmt.Sprintf("Failed to seek remote file: %v", errSeek))
 						_ = rf.Close()
 					}
-				} else {
-					logger.Warn(fmt.Sprintf("Partial file content mismatch for %s, restarting from zero.", tempRemotePath))
-					_ = rf.Close()
-					// We'll leave remoteFile nil so it gets Created (truncated) below
 				}
+				// Without a usable resume, remoteFile stays nil and is
+				// Created (truncated) below.
 			} else {
 				logger.Error(fmt.Sprintf("Failed to open remote file for resume: %v", errOpen))
 			}
@@ -734,9 +760,6 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 	// Use ReadFrom if available (provided by pkg/sftp.File for concurrent writes)
 	if rf, ok := targetWriter.(io.ReaderFrom); ok {
 		_, err = rf.ReadFrom(targetReader)
-		if err != nil {
-			trimPartialUpload(remoteFile, tempRemotePath)
-		}
 	} else {
 		_, err = io.Copy(targetWriter, targetReader)
 	}
@@ -768,7 +791,7 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 
 	// Success! Disable cleanup
 	cleanupRemote = false
-	logger.Info(fmt.Sprintf("Verification passed for %s", fileName+".tmp"))
+	logger.Info(fmt.Sprintf("Verification passed for %s", fileName+PartialSuffix))
 
 	// Rename temp file to final file
 	if s.Overwrite {
@@ -792,32 +815,6 @@ func (s *SFTPClient) upload(ctx context.Context, src localSource) (err error) {
 	}
 
 	return nil
-}
-
-// trimPartialUpload trims a failed transfer back to its last contiguous byte.
-//
-// With concurrent writes, requests for later offsets can succeed after an
-// earlier one has failed, so the temp file may contain a gap. Resume treats the
-// file as a prefix of the local one and only verifies the first megabyte, so a
-// gap further in would survive both that check and the final size comparison,
-// producing a corrupt upload. pkg/sftp leaves the file offset at the earliest
-// failed write, which is the last safe length.
-func trimPartialUpload(remoteFile SFTPFile, tempRemotePath string) {
-	truncator, ok := remoteFile.(interface{ Truncate(int64) error })
-	if !ok {
-		return
-	}
-
-	safeLen, err := remoteFile.Seek(0, io.SeekCurrent)
-	if err != nil {
-		logger.Warn(fmt.Sprintf("Could not determine safe length for %s, discarding partial file: %v", tempRemotePath, err))
-		return
-	}
-	if err := truncator.Truncate(safeLen); err != nil {
-		logger.Warn(fmt.Sprintf("Failed to trim partial file %s to %d bytes; a later resume will restart it: %v", tempRemotePath, safeLen, err))
-		return
-	}
-	logger.Info(fmt.Sprintf("Trimmed partial upload %s to %d contiguous bytes", tempRemotePath, safeLen))
 }
 
 func (s *SFTPClient) startLatencySampler(ctx context.Context) {

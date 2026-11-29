@@ -683,9 +683,9 @@ func TestQueueManager_RejectsSameRemoteTarget(t *testing.T) {
 	if err := qm.AddTasks([]string{"2026/IMG_0001.jpg"}, models.UploadRequest{RemoteDir: "/upload", Host: "server-c"}); err != nil {
 		t.Fatalf("same path on a different server was refused: %v", err)
 	}
-	// A file named like another upload's partial file must not share it.
-	if err := qm.AddTasks([]string{"clip.tmp", "clip"}, models.UploadRequest{RemoteDir: "/tmpcase"}); err == nil {
-		t.Fatal("clip.tmp and clip were accepted together; clip's partial file is clip.tmp")
+	// A partial-file name can never be queued as a finished upload.
+	if err := qm.AddTasks([]string{"clip" + sftpclient.PartialSuffix}, models.UploadRequest{RemoteDir: "/tmpcase"}); err == nil {
+		t.Fatal("a file with the partial-upload suffix was accepted")
 	}
 }
 
