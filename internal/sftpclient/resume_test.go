@@ -3,8 +3,10 @@ package sftpclient
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -25,6 +27,10 @@ func resumeCase(t *testing.T, size int, partial func(payload []byte) []byte, che
 		t.Fatal(err)
 	}
 	dst := filepath.Join(remoteDir, "payload.bin")
+	if info, err := os.Stat(src); err == nil {
+		// %SRC% stands for the identity of the source just written.
+		checkpoint = strings.ReplaceAll(checkpoint, "%SRC%", fmt.Sprintf("%d %d", info.Size(), info.ModTime().UnixNano()))
+	}
 	if partial != nil {
 		if err := os.WriteFile(dst+PartialSuffix, partial(payload), 0600); err != nil {
 			t.Fatal(err)
@@ -72,7 +78,7 @@ func withGap(n, from, to int) func([]byte) []byte {
 // A gap past the checkpoint (where unacknowledged writes were in flight) must
 // be rewritten, however far from the end it is.
 func TestResumeRewritesPastCheckpoint(t *testing.T) {
-	resumeCase(t, 12*mib+77, withGap(10*mib, 3*mib, 4*mib), "2097152")
+	resumeCase(t, 12*mib+77, withGap(10*mib, 3*mib, 4*mib), "2097152 %SRC%")
 }
 
 // An unreadable checkpoint means nothing in the partial is trusted, even if
@@ -85,7 +91,7 @@ func TestResumeWithUnusableCheckpointRestarts(t *testing.T) {
 // tail would never be overwritten.
 func TestResumeRestartsWhenPartialExceedsSource(t *testing.T) {
 	longer := func(p []byte) []byte { return append(append([]byte(nil), p...), make([]byte, mib)...) }
-	resumeCase(t, 3*mib, longer, "2097152")
+	resumeCase(t, 3*mib, longer, "2097152 %SRC%")
 }
 
 // A file under the partial name without a checkpoint was not created by an
@@ -124,12 +130,19 @@ func TestResumeMismatchRestartsFromZero(t *testing.T) {
 		_, _ = rand.Read(p)
 		return p
 	}
-	resumeCase(t, 5*mib+3, other, "2097152")
+	resumeCase(t, 5*mib+3, other, "2097152 %SRC%")
 }
 
 // A checkpoint beyond the partial's size is not trusted.
 func TestResumeIgnoresCheckpointPastPartial(t *testing.T) {
-	resumeCase(t, 5*mib, withGap(2*mib, 0, 0), "4194304")
+	resumeCase(t, 5*mib, withGap(2*mib, 0, 0), "4194304 %SRC%")
+}
+
+// A checkpoint written for a different version of the source (same length,
+// different modification time) is not trusted.
+func TestResumeRestartsWhenSourceChanged(t *testing.T) {
+	// Bytes 1.5-2 MiB differ: past the compared prefix, before the checkpoint.
+	resumeCase(t, 5*mib, withGap(4*mib, mib+mib/2, 2*mib), fmt.Sprintf("%d %d 1", 2*mib, 5*mib))
 }
 
 // Multi-segment uploads write checkpoints along the way and clean them up.
@@ -147,6 +160,7 @@ func TestIsReservedName(t *testing.T) {
 		"clip" + PartialSuffix + ".ok": true,
 		"dir/clip" + PartialSuffix:     true,
 		"dir" + PartialSuffix + "/a":   false,
+		"clip.UPLARR-PART.ok":          true,
 	} {
 		if got := IsReservedName(name); got != want {
 			t.Errorf("IsReservedName(%q) = %v, want %v", name, got, want)
