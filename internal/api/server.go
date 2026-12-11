@@ -338,6 +338,7 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 			attempt.blockedUntil = now.Add(loginBlockDuration)
 		}
 		globalLoginFailures++
+		chargedWindow := globalLoginWindowStart
 		loginAttemptsMu.Unlock()
 
 		if subtle.ConstantTimeCompare([]byte(loginReq.Password), []byte(config.AuthPassword)) != 1 {
@@ -348,7 +349,9 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 		// A successful login gives its attempt back.
 		loginAttemptsMu.Lock()
 		delete(loginAttempts, ip)
-		if globalLoginFailures > 0 {
+		// Only within the window it was charged to: a later window's count
+		// holds other clients' failures.
+		if globalLoginFailures > 0 && globalLoginWindowStart.Equal(chargedWindow) {
 			globalLoginFailures--
 		}
 		loginAttemptsMu.Unlock()

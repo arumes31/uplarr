@@ -364,6 +364,9 @@ func (qm *QueueManager) loadState() {
 	}
 	if state.MaxConcurrent > 0 {
 		qm.maxConcurrent = min(state.MaxConcurrent, models.MaxConcurrentFiles)
+		// Save the capped value, or an unchanged later request leaves the
+		// old one on disk.
+		qm.dirty = qm.dirty || qm.maxConcurrent != state.MaxConcurrent
 	}
 	// Rewrite state files from older versions straight away so plaintext
 	// passwords do not linger on disk until the queue next changes.

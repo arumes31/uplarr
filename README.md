@@ -75,7 +75,7 @@ graph TD
 - **`internal/api`** registers every route on one mux behind `secureHandler`. Local file access goes through `os.Root`, so neither `..` nor a symlink can leave `LOCAL_DIR`.
 - **`internal/queue`** owns the task list, persists it (SFTP passwords AES-GCM encrypted), and runs up to 10 transfers at once.
 - **`internal/sftpclient`** connects, verifies host keys, uploads in checkpointed segments, verifies the result, and throttles on latency.
-- **`internal/logger`** writes JSON log lines to stdout and streams them to the UI over Server-Sent Events.
+- **`internal/logger`** writes timestamp-prefixed JSON log lines to stderr and streams the JSON to the UI over Server-Sent Events.
 
 ## Getting Started
 
@@ -89,7 +89,7 @@ docker run -d \
   -v /your/local/data:/data:ro \
   -v uplarr_config:/config \
   --name uplarr \
-  ghcr.io/arumes31/uplarr:latest
+  ghcr.io/arumes31/uplarr:main
 ```
 
 > [!NOTE]
@@ -165,7 +165,7 @@ assets/readme/       README images
 
 ## Security
 
-Uplarr is a single-user admin tool: whoever holds the Web UI password can read and delete everything in `LOCAL_DIR` and connect to SFTP servers from the host's network. Put it behind HTTPS (a reverse proxy with `TRUST_PROXY=true`) before exposing it beyond a trusted network.
+Uplarr is a single-user admin tool: whoever holds the Web UI password can read and delete everything in `LOCAL_DIR` and connect to SFTP servers from the host's network. Put it behind HTTPS (a reverse proxy with `TRUST_PROXY=true`) for anything other than `localhost`: the login page needs a secure context (HTTPS or `localhost`) to derive the key that encrypts saved settings, and refuses to log in over plain HTTP from another address.
 
 - **Authentication is on by default.** Without `AUTH_PASSWORD`, Uplarr generates a password on first start. Set `ALLOW_NO_AUTH=true` to opt out explicitly. Sessions are random 256-bit tokens in an `HttpOnly`, `SameSite=Lax` cookie (also `Secure` over HTTPS) that expire after seven days and are dropped on logout or restart.
 - **Login rate limiting.** Five attempts per address, then a 15-minute block; attempts are counted before the password is checked, so parallel requests cannot exceed the budget. Failed logins are also limited globally (100 per 15 minutes). With `TRUST_PROXY=true` the limiter uses the rightmost `X-Forwarded-For` entry, the one your proxy appends.
@@ -233,7 +233,7 @@ unhelpful mid-transfer disconnect rather than a clear error.
 
 - **Branching**: `main` is the release branch and the base of every pull request. Work on a topic branch; do not push to `main` directly.
 - **Checks on a pull request**: lint, race-enabled tests, a build on Linux, Windows and macOS, gosec, govulncheck, a Trivy scan of the built image, CodeQL, Gitleaks and dependency review.
-- **Releases**: every merge to `main` that passes CI gets the next patch tag (`vX.Y.Z`). The tag triggers GoReleaser binaries and a multi-arch image on `ghcr.io/arumes31/uplarr`.
+- **Releases**: every merge to `main` that passes CI gets the next patch tag (`vX.Y.Z`) and publishes a multi-arch image as `ghcr.io/arumes31/uplarr:main` (plus a commit-SHA tag). GoReleaser binaries and version-tagged images are built when a maintainer pushes a `v*` tag; the automatic tags do not trigger them.
 - **Dependencies**: Dependabot opens weekly grouped updates for Go modules, GitHub Actions and Docker base images. Actions and base images are pinned by digest.
 
 ## Coding Standards
