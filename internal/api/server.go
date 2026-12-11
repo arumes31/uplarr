@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"sync"
@@ -341,10 +340,7 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 		globalLoginFailures++
 		loginAttemptsMu.Unlock()
 
-		// Hash both sides so the comparison time does not depend on the
-		// password's length.
-		got, want := sha256.Sum256([]byte(loginReq.Password)), sha256.Sum256([]byte(config.AuthPassword))
-		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+		if subtle.ConstantTimeCompare([]byte(loginReq.Password), []byte(config.AuthPassword)) != 1 {
 			http.Error(w, "Invalid password", http.StatusUnauthorized)
 			return
 		}
