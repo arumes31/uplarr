@@ -24,14 +24,31 @@ const contentSecurityPolicy = "default-src 'self'; " +
 	"form-action 'self'; " +
 	"frame-ancestors 'none'"
 
+// requestIsSecure reports whether the client reached us over HTTPS, either
+// directly or through the trusted reverse proxy.
+func requestIsSecure(r *http.Request, trustProxy bool) bool {
+	return r.TLS != nil || (trustProxy && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
+}
+
 // securityHeaders adds browser hardening headers to every response.
-func securityHeaders(next http.Handler) http.Handler {
+func securityHeaders(next http.Handler, trustProxy bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Content-Security-Policy", contentSecurityPolicy)
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "same-origin")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
+		if requestIsSecure(r, trustProxy) {
+			h.Set("Strict-Transport-Security", "max-age=31536000")
+		}
+		// File listings, queue state and downloads must not land in a shared
+		// or disk cache.
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			h.Set("Cache-Control", "no-store")
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -75,9 +92,9 @@ func requireJSONBody(next http.Handler) http.Handler {
 // secureHandler wraps the application mux with CSRF defences and security
 // headers. Cross-origin protection checks Sec-Fetch-Site and Origin on every
 // non-safe request, whether or not authentication is enabled.
-func secureHandler(next http.Handler) http.Handler {
+func secureHandler(next http.Handler, trustProxy bool) http.Handler {
 	cop := http.NewCrossOriginProtection()
-	return securityHeaders(cop.Handler(requireJSONBody(next)))
+	return securityHeaders(cop.Handler(requireJSONBody(next)), trustProxy)
 }
 
 // streamWriteTimeout bounds each single write of a long response (log stream,

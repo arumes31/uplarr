@@ -257,7 +257,20 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 	mux := http.NewServeMux()
 	outer := http.NewServeMux()
 	remote := newRemotePool(30 * time.Second)
-	outer.Handle("/", secureHandler(mux))
+	outer.Handle("/", secureHandler(mux, config.TrustProxy))
+
+	// post keeps state-changing handlers off GET: safe methods skip the
+	// cross-origin and content-type checks in secureHandler.
+	post := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", http.MethodPost)
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			next(w, r)
+		}
+	}
 
 	withAuth := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -282,17 +295,9 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 
 	mux.Handle("/static/", http.FileServer(http.FS(ui.StaticAssets)))
 
-	isSecureRequest := func(r *http.Request) bool {
-		if r.TLS != nil {
-			return true
-		}
-		if config.TrustProxy && strings.ToLower(r.Header.Get("X-Forwarded-Proto")) == "https" {
-			return true
-		}
-		return false
-	}
+	isSecureRequest := func(r *http.Request) bool { return requestIsSecure(r, config.TrustProxy) }
 
-	mux.HandleFunc("/api/login", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/login", post(func(w http.ResponseWriter, r *http.Request) {
 		if config.AuthPassword == "" {
 			w.WriteHeader(http.StatusOK)
 			return
@@ -314,47 +319,41 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 			attempt = &loginAttempt{}
 			loginAttempts[ip] = attempt
 		}
-		attempt.lastAttempt = time.Now()
+		now := time.Now()
+		attempt.lastAttempt = now
 
-		isBlocked := time.Now().Before(attempt.blockedUntil) || globalLoginBlockedLocked(time.Now())
-		loginAttemptsMu.Unlock()
-
-		if isBlocked {
+		if now.Before(attempt.blockedUntil) || globalLoginBlockedLocked(now) {
+			loginAttemptsMu.Unlock()
 			http.Error(w, "Too many login attempts. Please try again later.", http.StatusTooManyRequests)
 			return
 		}
+		// Count the attempt before the password is checked, in the same
+		// critical section as the block check: counting only after a failure
+		// let a burst of parallel requests all pass the check above.
+		if attempt.count >= maxLoginAttempts {
+			attempt.count = 0 // the previous ban expired
+		}
+		attempt.count++
+		if attempt.count >= maxLoginAttempts {
+			attempt.blockedUntil = now.Add(loginBlockDuration)
+		}
+		globalLoginFailures++
+		chargedWindow := globalLoginWindowStart
+		loginAttemptsMu.Unlock()
 
 		if subtle.ConstantTimeCompare([]byte(loginReq.Password), []byte(config.AuthPassword)) != 1 {
-			loginAttemptsMu.Lock()
-			currentAttempt, exists := loginAttempts[ip]
-			if !exists {
-				evictLoginAttemptsLocked()
-				currentAttempt = &loginAttempt{}
-				loginAttempts[ip] = currentAttempt
-			}
-
-			// Reset attempt count if the previous ban expired
-			if time.Now().After(currentAttempt.blockedUntil) && currentAttempt.count >= maxLoginAttempts {
-				currentAttempt.count = 0
-			}
-
-			currentAttempt.count++
-			currentAttempt.lastAttempt = time.Now()
-
-			if currentAttempt.count >= maxLoginAttempts {
-				currentAttempt.blockedUntil = time.Now().Add(loginBlockDuration)
-			}
-			if !globalLoginBlockedLocked(time.Now()) {
-				globalLoginFailures++
-			}
-			loginAttemptsMu.Unlock()
-
 			http.Error(w, "Invalid password", http.StatusUnauthorized)
 			return
 		}
 
+		// A successful login gives its attempt back.
 		loginAttemptsMu.Lock()
 		delete(loginAttempts, ip)
+		// Only within the window it was charged to: a later window's count
+		// holds other clients' failures.
+		if globalLoginFailures > 0 && globalLoginWindowStart.Equal(chargedWindow) {
+			globalLoginFailures--
+		}
 		loginAttemptsMu.Unlock()
 
 		token, err := generateToken()
@@ -378,7 +377,7 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 
 		logger.Info(fmt.Sprintf("Login successful. Secure cookie: %v, X-Forwarded-Proto: %s", isSecureRequest(r), r.Header.Get("X-Forwarded-Proto")))
 		w.WriteHeader(http.StatusOK)
-	})
+	}))
 
 	mux.HandleFunc("/api/auth/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -553,7 +552,7 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 		})
 	}))
 
-	mux.HandleFunc("/api/files/action", withAuth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/files/action", post(withAuth(func(w http.ResponseWriter, r *http.Request) {
 		var req models.FileActionRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "Bad request: "+err.Error(), http.StatusBadRequest)
@@ -609,7 +608,7 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 			return
 		}
 		w.WriteHeader(http.StatusOK)
-	}))
+	})))
 
 	mux.HandleFunc("/api/files/download", withAuth(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -665,7 +664,7 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 		http.ServeContent(w, r, info.Name(), info.ModTime(), content)
 	}))
 
-	mux.HandleFunc("/api/test-connection", withAuth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/test-connection", post(withAuth(func(w http.ResponseWriter, r *http.Request) {
 		var req models.UploadRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "Bad request", http.StatusBadRequest)
@@ -683,9 +682,9 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 		defer client.Close()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"message": "Connection successful"})
-	}))
+	})))
 
-	mux.HandleFunc("/api/remote/files", withAuth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/remote/files", post(withAuth(func(w http.ResponseWriter, r *http.Request) {
 		var req models.UploadRequest
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -719,9 +718,9 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 			"current_path": remotePath,
 			"files":        files,
 		})
-	}))
+	})))
 
-	mux.HandleFunc("/api/remote/files/action", withAuth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/remote/files/action", post(withAuth(func(w http.ResponseWriter, r *http.Request) {
 		var req models.FileActionRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "Bad request", http.StatusBadRequest)
@@ -765,9 +764,9 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 			return
 		}
 		w.WriteHeader(http.StatusOK)
-	}))
+	})))
 
-	mux.HandleFunc("/api/upload", withAuth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/upload", post(withAuth(func(w http.ResponseWriter, r *http.Request) {
 		var req models.UploadRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "Bad request", http.StatusBadRequest)
@@ -832,9 +831,9 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 		}
 
 		_ = json.NewEncoder(w).Encode(map[string]string{"message": "Tasks added to queue"})
-	}))
+	})))
 
-	mux.HandleFunc("/api/throttle/update", withAuth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/throttle/update", post(withAuth(func(w http.ResponseWriter, r *http.Request) {
 		var req models.UploadRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "Bad request", http.StatusBadRequest)
@@ -844,7 +843,7 @@ func SetupApp(config models.Config, qm *queue.QueueManager) (*http.ServeMux, err
 		qm.UpdateHostLimiter(req.Host, req.RateLimitKBps, req.MinLimitKBps, req.MaxLatencyMs, req.ConcurrentFiles)
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]string{"message": "Throttling updated"})
-	}))
+	})))
 
 	mux.HandleFunc("/api/queue", withAuth(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {

@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -307,5 +309,67 @@ func TestUploadRejectsExcessiveRetries(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), `"error":"Retries must be between 0 and 100"`) {
 			t.Fatalf("max_retries=%d: want JSON error, got %q", n, rec.Body.String())
 		}
+	}
+}
+
+func TestTransportAndCacheHeaders(t *testing.T) {
+	dir := t.TempDir()
+	qm := queue.NewQueueManager(dir, t.TempDir())
+	t.Cleanup(qm.Shutdown)
+	app, err := SetupApp(models.Config{LocalDir: dir, TrustProxy: true}, qm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, httptest.NewRequest("GET", "/api/health", nil))
+	if got := rec.Header().Get("Strict-Transport-Security"); got != "" {
+		t.Errorf("plain HTTP must not send HSTS, got %q", got)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("API responses must not be cached, got %q", rec.Header().Get("Cache-Control"))
+	}
+
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("X-Forwarded-Proto", "https")
+	app.ServeHTTP(rec, req)
+	if rec.Header().Get("Strict-Transport-Security") == "" {
+		t.Error("HTTPS behind the trusted proxy must send HSTS")
+	}
+}
+
+func TestWriteEndpointsRequirePost(t *testing.T) {
+	app, _ := newSecurityTestApp(t, "")
+	for _, path := range []string{"/api/login", "/api/files/action", "/api/test-connection", "/api/remote/files", "/api/remote/files/action", "/api/upload", "/api/throttle/update"} {
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, newJSONRequest("GET", path, strings.NewReader(`{"action":"mkdir","path":"x"}`)))
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("GET %s: got %d, want 405", path, rec.Code)
+		}
+	}
+}
+
+// A burst of parallel wrong passwords must not get more guesses than the
+// per-address budget.
+func TestLoginLimiterHoldsUnderParallelRequests(t *testing.T) {
+	resetLoginLimiter(t)
+	t.Cleanup(func() { resetLoginLimiter(t) })
+	app, _ := newSecurityTestApp(t, "secret")
+
+	var wg sync.WaitGroup
+	var guesses atomic.Int32
+	for range 50 {
+		wg.Go(func() {
+			rec := httptest.NewRecorder()
+			app.ServeHTTP(rec, newJSONRequest("POST", "/api/login", strings.NewReader(`{"password":"wrong"}`)))
+			if rec.Code == http.StatusUnauthorized {
+				guesses.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if got := int(guesses.Load()); got != maxLoginAttempts {
+		t.Fatalf("%d password guesses were evaluated, want %d", got, maxLoginAttempts)
 	}
 }

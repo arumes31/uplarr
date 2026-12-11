@@ -6,6 +6,10 @@ import "time"
 // and restored from saved queue state.
 const MaxRetriesLimit = 100
 
+// MaxConcurrentFiles caps simultaneous transfers, matching the upload form.
+// Each transfer holds its own SSH connection.
+const MaxConcurrentFiles = 10
+
 type Config struct {
 	LocalDir     string
 	ConfigDir    string

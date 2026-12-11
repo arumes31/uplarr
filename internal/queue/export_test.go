@@ -25,3 +25,10 @@ func SetSaveDelay(d time.Duration) (restore func()) {
 	saveDelay = d
 	return func() { saveDelay = old }
 }
+
+// MaxConcurrent reports the transfer concurrency; tests only.
+func (qm *QueueManager) MaxConcurrent() int {
+	qm.mu.Lock()
+	defer qm.mu.Unlock()
+	return qm.maxConcurrent
+}
