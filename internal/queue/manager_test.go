@@ -735,3 +735,12 @@ func TestQueueManager_RestoredReservedNameIsFailed(t *testing.T) {
 		t.Fatal("retry of a reserved-name task was accepted")
 	}
 }
+
+func TestConcurrencyIsCapped(t *testing.T) {
+	qm := queue.NewQueueManager(t.TempDir(), t.TempDir())
+	defer qm.Shutdown()
+	qm.UpdateHostLimiter("h", 0, 0, 0, 1_000_000)
+	if qm.MaxConcurrent() != models.MaxConcurrentFiles {
+		t.Fatalf("maxConcurrent = %d, want %d", qm.MaxConcurrent(), models.MaxConcurrentFiles)
+	}
+}

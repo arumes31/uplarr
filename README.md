@@ -1,9 +1,10 @@
 <p align="center">
-  <img src="assets/readme/hero.svg" width="100%" alt="Uplarr: browse local files, queue them, and upload to any SFTP server from your browser">
+  <img src="assets/readme/hero.svg?v=2" width="100%" alt="Uplarr: browse local files, queue them, and upload to any SFTP server from your browser">
 </p>
 
 <p align="center">
   <a href="https://github.com/arumes31/uplarr/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/arumes31/uplarr/ci.yml?branch=main&style=for-the-badge&logo=github-actions&label=CI" alt="CI Status"></a>
+  <a href="https://github.com/arumes31/uplarr/actions/workflows/security.yml"><img src="https://img.shields.io/github/actions/workflow/status/arumes31/uplarr/security.yml?branch=main&style=for-the-badge&logo=github-actions&label=Security" alt="Security Scan Status"></a>
   <a href="https://github.com/arumes31/uplarr/releases"><img src="https://img.shields.io/github/v/release/arumes31/uplarr?style=for-the-badge&logo=github&color=blue" alt="Latest Release"></a>
   <img src="https://img.shields.io/github/go-mod/go-version/arumes31/uplarr?style=for-the-badge&logo=go&logoColor=white" alt="Go Version">
   <a href="https://github.com/arumes31/uplarr/pkgs/container/uplarr"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker"></a>
@@ -12,40 +13,73 @@
 </p>
 
 <p align="center">
-  <a href="#-quick-start">Quick Start</a> ·
-  <a href="#️-configuration-environment-variables">Configuration</a> ·
-  <a href="#-security-notes">Security</a> ·
-  <a href="#-sftp-tuning">SFTP Tuning</a>
+  <a href="#getting-started">Getting Started</a> ·
+  <a href="#configuration">Configuration</a> ·
+  <a href="#security">Security</a> ·
+  <a href="#project-architecture">Architecture</a> ·
+  <a href="#sftp-tuning">SFTP Tuning</a> ·
+  <a href="#contributing">Contributing</a>
 </p>
 
 # Uplarr
 
-**Uplarr** is a self-hosted Go web app for moving files from local storage to remote SFTP servers. Pick files in a dual-pane browser, queue them, and watch each transfer live — the queue survives restarts, and your data directory can stay mounted read-only.
+**Uplarr** is a self-hosted Go web app for moving files from local storage to remote SFTP servers. Pick files in a dual-pane browser, queue them, and watch each transfer live. The queue survives restarts, interrupted uploads resume from a checkpoint, and your data directory can stay mounted read-only.
 
 <p align="center">
   <img src="assets/readme/interface.png" width="100%" alt="Uplarr web interface: local and remote file panes, transfer queue, SFTP connection form and live log">
 </p>
 
----
+## Technology Stack
 
-## ✨ Key Features
+| Layer | Technology |
+| :--- | :--- |
+| Language | Go 1.27.5 (standard library `net/http`, `os.Root`, `embed`) |
+| SFTP / SSH | [`github.com/pkg/sftp`](https://github.com/pkg/sftp) v1.13.13, [`golang.org/x/crypto/ssh`](https://pkg.go.dev/golang.org/x/crypto/ssh) v0.59.0 |
+| Rate limiting | [`golang.org/x/time/rate`](https://pkg.go.dev/golang.org/x/time/rate) v0.16.0 |
+| Frontend | Vanilla JavaScript, HTML and CSS, embedded in the binary; installable as a PWA. No framework, no CDN |
+| Storage | No database. Queue state is one JSON file in `CONFIG_DIR` |
+| Packaging | Single static binary (GoReleaser: Linux, Windows, macOS on amd64/arm64) and an Alpine 3.24 image that runs as a non-root user |
+| CI | GitHub Actions: golangci-lint v2.14.0, `go test -race`, gosec, govulncheck, Trivy, CodeQL, Gitleaks, dependency review |
 
-- 📦 **Background Queue**: Persistent task manager that survives container restarts, with full queue management and pause/resume support.
-- 📁 **File Management**: Create folders, rename, and delete files on both local and remote filesystems.
-- 📂 **WinSCP-Style Browser**: Advanced dual-pane interface for browsing local and remote files with full directory navigation.
-- 🔄 **Mass Rename Utility**: Powerful regex-based bulk renaming with real-time preview and sequence formatting (`$idx`).
-- 🖱️ **Drag & Drop**: Seamlessly upload files by dragging them from the local pane to the remote directory of your choice.
-- 🛠 **Dynamic Configuration**: Configure and test SFTP connections, including host key verification toggles and advanced latency floor tuning.
-- 📉 **Compact View Mode**: Toggleable high-density interface for managing large file structures with horizontal layout optimization.
-- 📡 **Real-time SSE Logs**: Integrated Server-Sent Events (SSE) provide live terminal-style feedback for all operations.
-- 🔐 **Encrypted Storage**: Settings saved in the browser are AES-GCM encrypted with secure master-key management, and SFTP passwords in the server-side queue state are AES-GCM encrypted at rest.
-- 🐳 **Multi-arch Images**: `amd64` and `arm64` images on the GitHub Container Registry.
+## Project Architecture
 
----
+One Go process serves the embedded web UI and a JSON API, runs the upload queue, and holds the SFTP connections. The browser never talks to the SFTP server.
 
-## 🚀 Quick Start
+```mermaid
+graph TD
+    User([Browser]) <--> MW[Security middleware<br/>headers, same-origin check, JSON-only, body limits]
+    MW <--> API[HTTP API - internal/api]
 
-### Using Docker (Recommended)
+    subgraph Backend [Go process]
+        API <--> Logs[SSE log broadcaster - internal/logger]
+        API <--> Queue[Queue manager - internal/queue]
+        API <--> Pool[Remote browse pool]
+        Queue --> SFTP[SFTP client - internal/sftpclient]
+        Pool --> SFTP
+        SFTP <--> Limiter[Adaptive rate limiter]
+    end
+
+    subgraph Storage
+        Local[(LOCAL_DIR)]
+        State[(CONFIG_DIR<br/>queue state, keys, known_hosts)]
+        Remote[(Remote SFTP server)]
+    end
+
+    API <--> Local
+    Queue <--> Local
+    Queue <--> State
+    SFTP <--> Remote
+    Logs -- live log --> User
+```
+
+- **`internal/api`** registers every route on one mux behind `secureHandler`. Local file access goes through `os.Root`, so neither `..` nor a symlink can leave `LOCAL_DIR`.
+- **`internal/queue`** owns the task list, persists it (SFTP passwords AES-GCM encrypted), and runs up to 10 transfers at once.
+- **`internal/sftpclient`** connects, verifies host keys, uploads in checkpointed segments, verifies the result, and throttles on latency.
+- **`internal/logger`** writes JSON log lines to stdout and streams them to the UI over Server-Sent Events.
+
+## Getting Started
+
+### Docker (recommended)
 
 ```bash
 docker run -d \
@@ -61,77 +95,32 @@ docker run -d \
 > [!NOTE]
 > Without `AUTH_PASSWORD`, a random Web UI password is generated on first start. Read it from the log (`docker logs uplarr`) or with `docker exec uplarr cat /config/.auth_password`.
 
-### Using Docker Compose
+### Docker Compose
 
-For a complete production-ready setup using the GitHub Container Registry image, see the [docker-compose.ghcr.yml](docker-compose.ghcr.yml) example.
+[docker-compose.ghcr.yml](docker-compose.ghcr.yml) runs the published image with a read-only root filesystem and all capabilities dropped:
 
-Quick setup: `docker compose -f docker-compose.ghcr.yml up -d`
-
-Or create a manual `docker-compose.yml`:
-
-```yaml
-services:
-  uplarr:
-    image: ghcr.io/arumes31/uplarr:main
-    ports:
-      - "8080:8080"
-    environment:
-      - LOCAL_DIR=/data
-      - CONFIG_DIR=/config
-      - AUTH_PASSWORD=your_secure_password
-    volumes:
-      - uplarr_config:/config
-      - /path/to/local/data:/data:ro
-
-volumes:
-  uplarr_config:
+```bash
+docker compose -f docker-compose.ghcr.yml up -d
 ```
 
-Run with: `docker compose up -d`
+[docker-compose.yml](docker-compose.yml) builds the image from source with the same hardening.
 
-### Local Development
+### From source
 
-1. **Prerequisites**: Go 1.27.4+ installed.
-2. **Install & Run**:
-   ```bash
-   go mod download
-   go run ./cmd/uplarr
-   ```
-3. **Access**: Open [http://localhost:8080](http://localhost:8080).
+Prerequisite: Go 1.27.5 or newer.
 
----
-
-## 📊 How It Works
-
-```mermaid
-graph TD
-    User([User]) <--> WebGUI[Modern Web GUI - Vanilla JS/CSS]
-    WebGUI <--> API[Go HTTP API]
-    
-    subgraph Backend [Go Backend]
-        API <--> Broadcaster[SSE Log Broadcaster]
-        API <--> Queue[File Queue Manager]
-        Queue --> SFTP[SFTP Client - golang.org/x/crypto/ssh]
-        SFTP <--> Limiter[Rate Limiter - golang.org/x/time/rate]
-    end
-    
-    subgraph Storage
-        Local[(Local Storage /test_data)]
-        Remote[(Remote SFTP Server)]
-    end
-    
-    Queue <--> Local
-    SFTP <--> Remote
-    Broadcaster -- Push Updates --> User
+```bash
+go mod download
+go run ./cmd/uplarr
 ```
 
----
+Open [http://localhost:8080](http://localhost:8080). Run from source, the app listens on `127.0.0.1` only and browses `./test_data`.
 
-## ⚙️ Configuration (Environment Variables)
+### Configuration
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
-| `LOCAL_DIR` | Directory to monitor for files | `./test_data` |
+| `LOCAL_DIR` | Directory whose files can be browsed and uploaded | `./test_data` |
 | `CONFIG_DIR` | Directory for application state (queue) | `./config` |
 | `WEB_PORT` | Port for the Web GUI | `8080` |
 | `BIND_ADDR` | Interface the Web GUI listens on (the Docker image sets `0.0.0.0`) | `127.0.0.1` |
@@ -146,23 +135,51 @@ graph TD
 | `UPLARR_SFTP_MAX_PACKET` | SFTP payload bytes per request (1024–131072) | `32768` |
 | `UPLARR_SFTP_MAX_REQUESTS` | Concurrent in-flight requests per file (1–1024) | `128` |
 
-*Connection details (host, credentials, remote path) are managed dynamically via
-the Web UI. The two `UPLARR_SFTP_*` variables tune transport throughput — see
-[SFTP Tuning](#-sftp-tuning) below.*
+Connection details (host, credentials, remote path) are entered in the Web UI. The two `UPLARR_SFTP_*` variables tune transport throughput; see [SFTP Tuning](#sftp-tuning).
 
----
+## Project Structure
 
-## 🔒 Security Notes
+```text
+cmd/uplarr/          entry point: environment config, password bootstrap, HTTP server
+internal/api/        routes, sessions, login limiter, security middleware, remote browse pool
+internal/queue/      persistent upload queue and credential encryption
+internal/sftpclient/ SSH/SFTP connection, host key checks, resumable upload, rate limiter
+internal/logger/     JSON logging and the SSE broadcast
+internal/models/     request, task and config types
+ui/static/           web UI (HTML, CSS, JS, fonts, service worker), embedded with go:embed
+assets/readme/       README images
+.github/workflows/   CI, security scans, Docker and release pipelines
+```
 
-- **Authentication is on by default.** Without `AUTH_PASSWORD`, Uplarr generates a password on first start; read it from the container log or with `docker exec uplarr cat /config/.auth_password`. Set `ALLOW_NO_AUTH=true` to opt out explicitly.
-- **CSRF protection.** State-changing API requests must be `application/json` and same-origin (checked through `Sec-Fetch-Site`/`Origin`), whether or not authentication is enabled.
+## Key Features
+
+- **Dual-pane browser**: navigate local and remote directories side by side, then drag files across to queue them.
+- **Persistent queue**: pause, resume, retry and remove tasks; the queue survives container restarts.
+- **Resumable, verified uploads**: transfers continue from a checkpoint after an interruption and are verified before the partial file is renamed into place.
+- **File management**: create folders, rename and delete on both sides.
+- **Mass rename**: regex-based bulk rename with a live preview and sequence numbers (`$idx`).
+- **Adaptive throttling**: a speed cap that backs off when latency to the server rises, adjustable while transfers run.
+- **Live log**: every operation is streamed to the UI over Server-Sent Events.
+- **Encrypted settings**: the SFTP password is AES-GCM encrypted both in the browser's storage and in the server-side queue state.
+- **Multi-arch images**: `amd64` and `arm64` on the GitHub Container Registry.
+
+## Security
+
+Uplarr is a single-user admin tool: whoever holds the Web UI password can read and delete everything in `LOCAL_DIR` and connect to SFTP servers from the host's network. Put it behind HTTPS (a reverse proxy with `TRUST_PROXY=true`) before exposing it beyond a trusted network.
+
+- **Authentication is on by default.** Without `AUTH_PASSWORD`, Uplarr generates a password on first start. Set `ALLOW_NO_AUTH=true` to opt out explicitly. Sessions are random 256-bit tokens in an `HttpOnly`, `SameSite=Lax` cookie (also `Secure` over HTTPS) that expire after seven days and are dropped on logout or restart.
+- **Login rate limiting.** Five attempts per address, then a 15-minute block; attempts are counted before the password is checked, so parallel requests cannot exceed the budget. Failed logins are also limited globally (100 per 15 minutes). With `TRUST_PROXY=true` the limiter uses the rightmost `X-Forwarded-For` entry, the one your proxy appends.
+- **CSRF protection.** State-changing API endpoints accept only `POST` with `application/json` from the same origin (checked through `Sec-Fetch-Site`/`Origin`), whether or not authentication is enabled.
+- **Browser hardening.** Every response carries a Content-Security-Policy (scripts from the app's own origin only, no framing), `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy` and `Permissions-Policy`. `Strict-Transport-Security` is added on HTTPS requests, and API responses are sent with `Cache-Control: no-store`.
+- **Path containment.** Local file operations run inside `LOCAL_DIR` through `os.Root`; private keys are read only from `SSH_KEYS_DIR`.
 - **Host key verification.** Untick *Skip Host Key Verification* to verify SFTP servers: the first key seen for a host is pinned in `SSH_KNOWN_HOSTS` (its fingerprint is written to the log) and a changed key is refused. To trust a changed key, remove the host's line from that file. Pre-populate the file and set `SSH_TOFU=false` for strict verification.
 - **Private keys** must live in `SSH_KEYS_DIR` (mount them read-only, e.g. `./keys:/config/keys:ro`); enter only the file name in the UI.
-- **Reverse proxies.** With `TRUST_PROXY=true`, the login rate limiter uses the rightmost `X-Forwarded-For` entry (the one your proxy appends). Failed logins are also limited globally.
+- **Outbound connections.** SFTP connections to link-local addresses, which include cloud metadata endpoints, are refused unless `UPLARR_ALLOW_LINK_LOCAL=true`. Connection errors returned to the browser are generic; details go to the server log only.
+- **Secrets at rest.** Queued SFTP passwords are AES-256-GCM encrypted with `UPLARR_SECRET_KEY` or a generated key file. Keep `CONFIG_DIR` private: it holds that key, the generated Web UI password and the pinned host keys.
 
----
+Known limits: the CSP still allows inline styles, authenticated API calls are not rate limited, and Uplarr does not terminate TLS itself. Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
-## 💾 Storage & Persistence
+## Storage & Persistence
 
 Uplarr maintains a background queue that survives container and process restarts. Uploads that are running when the app stops go back to *Pending* and resume from the partial `<name>.uplarr-part` file on the server. Uploads are sent in 64 MiB segments, and after each fully acknowledged segment a checkpoint (`<name>.uplarr-part.ok`) records how far the file is complete (the segment is flushed to the server's disk first where the server supports `fsync@openssh.com`, as OpenSSH does; on other servers a server crash can lose data a checkpoint already counted). A resume continues from that checkpoint, so a transfer cut off mid-write never leaves a gap in the finished file; an unreadable checkpoint, or a source that changed, restarts the upload. The checkpoint is written before the partial file, so a `.uplarr-part` file on the server without one (for example a finished file uploaded under that name by an older version) is never overwritten: that upload fails and asks you to move or delete it. Queue changes are saved within about two seconds and always on a clean shutdown; if the process is killed abruptly, changes from those last seconds can be missing.
 
@@ -172,9 +189,7 @@ Uplarr maintains a background queue that survives container and process restarts
 - **Persistence**: The `CONFIG_DIR` mount **must be writable** (`:rw`) for the application to save its queue.
 - **Remote file names**: Files are uploaded into the remote directory by file name, without their local subfolders. A batch that would put two files on the same remote name (for example `2025/IMG_0001.jpg` and `2026/IMG_0001.jpg`), or one that clashes with a file still in the queue, is refused. Local files whose names contain `.uplarr-part` cannot be queued, because that name is reserved for partial uploads and their checkpoints. Partial `.tmp` files left by older versions are not resumed; those uploads restart, and the old `.tmp` files can be deleted.
 
----
-
-## 🔧 SFTP Tuning
+## SFTP Tuning
 
 Uploads pipeline many requests at once, so a single large file is not limited
 to one packet per network round trip. Both knobs below are environment
@@ -214,39 +229,58 @@ If transfers begin failing after a change, revert to `UPLARR_SFTP_MAX_PACKET=327
 first — an oversized packet is the more likely culprit, and it presents as an
 unhelpful mid-transfer disconnect rather than a clear error.
 
----
-## 🧪 Testing
+## Development Workflow
+
+- **Branching**: `main` is the release branch and the base of every pull request. Work on a topic branch; do not push to `main` directly.
+- **Checks on a pull request**: lint, race-enabled tests, a build on Linux, Windows and macOS, gosec, govulncheck, a Trivy scan of the built image, CodeQL, Gitleaks and dependency review.
+- **Releases**: every merge to `main` that passes CI gets the next patch tag (`vX.Y.Z`). The tag triggers GoReleaser binaries and a multi-arch image on `ghcr.io/arumes31/uplarr`.
+- **Dependencies**: Dependabot opens weekly grouped updates for Go modules, GitHub Actions and Docker base images. Actions and base images are pinned by digest.
+
+## Coding Standards
+
+- Format with `gofmt` and keep `golangci-lint run ./...` clean (v2.14.0, default linters).
+- Standard library first: there are three direct dependencies. Add one only when the alternative is a substantial amount of code.
+- Every local path from a request is normalised with `queue.LocalRel` and opened through `os.Root`. Do not build paths into `LOCAL_DIR` with `filepath.Join` and open them directly.
+- New API routes go on the mux inside `SetupApp`, wrapped in `withAuth`, and in `post` when they change state.
+- Never return raw SFTP or file system errors to the client; log them and return a generic message (see `sftpclient.PublicConnectError`).
+- A `#nosec` annotation names the rule and gives the reason on the same line.
+- Comments explain why, not what.
+- Frontend: no external scripts, fonts or CDNs. Render untrusted text with `textContent` or `escapeHTML`, and keep the page working under the CSP.
+
+## Testing
 
 ```bash
 # Run the full suite
 go test ./...
+
+# With the race detector, as CI does
+go test -race ./...
 
 # View a coverage report
 go test -coverprofile=coverage.out ./...
 go tool cover -html=coverage.out
 ```
 
-CI runs the suite with the race detector on code changes to `main` and uploads coverage to Codecov.
+Tests live next to the code they cover and use only the standard `testing` package. SFTP behaviour is tested against an in-process SSH/SFTP server, so no network or external service is needed. Security behaviour (path containment, CSRF checks, headers, login limiting, host key handling) has its own tests in `internal/api/security_test.go` and `internal/sftpclient/security_test.go`; add to them when you change that code. CI uploads coverage to Codecov.
 
----
-
-## 🤝 Contributing
+## Contributing
 
 Contributions are welcome:
 
-1. Fork the Project.
-2. Create a Feature Branch (`git checkout -b feature/AmazingFeature`).
-3. Commit Changes (`git commit -m 'Add some AmazingFeature'`).
-4. Push to the Branch (`git push origin feature/AmazingFeature`).
-5. Open a Pull Request to the `main` branch.
+1. Fork the project and create a branch (`git checkout -b fix/short-description`).
+2. Make the change with a test that fails without it.
+3. Run `golangci-lint run ./...` and `go test -race ./...`.
+4. Open a pull request against `main` and fill in the [pull request template](.github/PULL_REQUEST_TEMPLATE.md).
 
----
+Good examples to follow: `internal/api/middleware.go` for a small, commented middleware; `internal/api/security_test.go` for the HTTP test style; `internal/sftpclient/security.go` for error handling that keeps details out of client responses.
 
-## 📄 License
+Use the [issue templates](.github/ISSUE_TEMPLATE) for bugs and feature requests, and [SECURITY.md](SECURITY.md) for vulnerabilities.
 
-Distributed under the **MIT License**. See `LICENSE` for more information.
+## License
+
+Distributed under the **MIT License**. See [LICENSE](LICENSE).
 
 ---
 <p align="center">
-  <i>Built with ❤️ using Go and Vanilla JS.</i>
+  <i>Built with Go and vanilla JS.</i>
 </p>

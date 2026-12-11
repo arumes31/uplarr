@@ -363,7 +363,7 @@ func (qm *QueueManager) loadState() {
 		qm.tasks = append(qm.tasks, d.Task)
 	}
 	if state.MaxConcurrent > 0 {
-		qm.maxConcurrent = state.MaxConcurrent
+		qm.maxConcurrent = min(state.MaxConcurrent, models.MaxConcurrentFiles)
 	}
 	// Rewrite state files from older versions straight away so plaintext
 	// passwords do not linger on disk until the queue next changes.
@@ -473,6 +473,7 @@ func (qm *QueueManager) UpdateHostLimiter(host string, rateLimitKBps, minLimitKB
 		logger.Info(fmt.Sprintf("Live-updated throttling for host %s: %v KB/s, %v KB/s min, %v ms latency", host, rateLimitKBps, minLimitKBps, maxLatencyMs))
 	}
 
+	concurrentFiles = min(concurrentFiles, models.MaxConcurrentFiles)
 	// Update concurrency if specified
 	if concurrentFiles > 0 {
 		qm.mu.Lock()
