@@ -3,7 +3,8 @@
 
 services:
   uplarr:
-    image: ghcr.io/arumes31/uplarr:v2.2
+    # Override with UPLARR_IMAGE to pin a commit tag (sha-<commit>) or a digest.
+    image: ${UPLARR_IMAGE:-ghcr.io/arumes31/uplarr:main}
     container_name: uplarr
     restart: unless-stopped
     read_only: true
