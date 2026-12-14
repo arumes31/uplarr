@@ -19,8 +19,12 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
+# The minimum versions fail the build instead of shipping a stale cached upgrade
+# layer (CVE-2026-140044 busybox, CVE-2026-107494 and CVE-2026-124709 openssl).
 RUN apk --no-cache upgrade \
     && apk --no-cache add ca-certificates tzdata \
+        'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' \
+        'libssl3>=3.5.10-r0' 'libcrypto3>=3.5.10-r0' \
     && mkdir -p /app /config /data \
     && chown -R 10001:10001 /app /config /data
 
