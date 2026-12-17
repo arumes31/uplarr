@@ -1,0 +1,20 @@
+[
+  "Uplarr",
+  "Browse, queue and resume SFTP uploads",
+  "#11649F",
+  "#256C5A",
+  "M14 37h45 M48 24l13 13-13 13 M12 14h23 M12 60h23 M24 8l11 6-11 6",
+  [
+    "Pick local files",
+    "Queue transfers",
+    "Upload to SFTP"
+  ],
+  [
+    "Two file panes",
+    "Persistent queue",
+    "Resumable uploads",
+    "Read-only source",
+    "Web UI password",
+    "SFTP tuning"
+  ]
+]
