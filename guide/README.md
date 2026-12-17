@@ -105,13 +105,13 @@ docker run -d \
 <a id="ref-docker-compose"></a>
 ### Docker Compose
 
-[docker-compose.ghcr.yml](../docker-compose.ghcr.yml) runs the published image with a read-only root filesystem and all capabilities dropped:
+[docker-compose.ghcr.yml](../docker-compose.ghcr.yml) runs the published image with a read-only root filesystem and all capabilities dropped. Before starting it, replace `/path/to/your/media` with the host directory that contains your files.
 
 ```bash
 docker compose -f docker-compose.ghcr.yml up -d
 ```
 
-[docker-compose.yml](../docker-compose.yml) builds the image from source with the same hardening.
+[docker-compose.yml](../docker-compose.yml) builds the image from source with the same hardening. Replace `/path/to/your/local/files` in that file before starting it.
 
 <a id="ref-from-source"></a>
 ### From source
@@ -168,7 +168,7 @@ assets/readme/       README images
 - **Dual-pane browser**: navigate local and remote directories side by side, then drag files across to queue them.
 - **Persistent queue**: pause, resume, retry and remove tasks; the queue survives container restarts.
 - **Resumable, verified uploads**: transfers continue from a checkpoint after an interruption and are verified before the partial file is renamed into place.
-- **File management**: create folders, rename and delete on both sides.
+- **File management**: create folders, rename and delete on both sides. Local changes require a writable `/data` mount. Both Compose examples mount it read-only; keep that default unless local writes are needed.
 - **Mass rename**: regex-based bulk rename with a live preview and sequence numbers (`$idx`).
 - **Adaptive throttling**: a speed cap that backs off when latency to the server rises, adjustable while transfers run.
 - **Live log**: every operation is streamed to the UI over Server-Sent Events.
@@ -179,6 +179,8 @@ assets/readme/       README images
 ## Security
 
 Uplarr is a single-user admin tool: whoever holds the Web UI password can read and delete everything in `LOCAL_DIR` and connect to SFTP servers from the host's network. Put it behind HTTPS (a reverse proxy with `TRUST_PROXY=true`) for anything other than `localhost`: the login page needs a secure context (HTTPS or `localhost`) to derive the key that encrypts saved settings, and refuses to log in over plain HTTP from another address.
+
+Before enabling `TRUST_PROXY`, make sure only your reverse proxy can reach Uplarr’s backend port. For a proxy on the same host, bind the published port to loopback (`-p 127.0.0.1:8080:8080` or `"127.0.0.1:8080:8080"` in Compose). For a proxy on another host, restrict the backend port to that proxy with a firewall or private network. The examples above publish on all host interfaces unless you change the binding.
 
 - **Authentication is on by default.** Without `AUTH_PASSWORD`, Uplarr generates a password on first start. Set `ALLOW_NO_AUTH=true` to opt out explicitly. Sessions are random 256-bit tokens in an `HttpOnly`, `SameSite=Lax` cookie (also `Secure` over HTTPS) that expire after seven days and are dropped on logout or restart.
 - **Login rate limiting.** Five attempts per address, then a 15-minute block; attempts are counted before the password is checked, so parallel requests cannot exceed the budget. Failed logins are also limited globally (100 per 15 minutes). With `TRUST_PROXY=true` the limiter uses the rightmost `X-Forwarded-For` entry, the one your proxy appends.
@@ -251,7 +253,7 @@ unhelpful mid-transfer disconnect rather than a clear error.
 
 - **Branching**: `main` is the release branch and the base of every pull request. Work on a topic branch; do not push to `main` directly.
 - **Checks on a pull request**: lint, race-enabled tests, a build on Linux, Windows and macOS, gosec, govulncheck, a Trivy scan of the built image, CodeQL, Gitleaks and dependency review.
-- **Releases**: every merge to `main` that passes CI gets the next patch tag (`vX.Y.Z`) and publishes a multi-arch image as `ghcr.io/arumes31/uplarr:main` (plus a commit-SHA tag). GoReleaser binaries and version-tagged images are built when a maintainer pushes a `v*` tag; the automatic tags do not trigger them.
+- **Releases**: the Docker workflow builds and publishes multi-arch `ghcr.io/arumes31/uplarr:main` and commit-SHA tags on pushes to `main`, independently of the CI workflow. The automatic patch tag (`vX.Y.Z`) requires successful lint, test and build jobs. GoReleaser binaries and version-tagged images are built when a maintainer pushes a matching version tag; the automatic tags do not trigger them.
 - **Dependencies**: Dependabot opens weekly grouped updates for Go modules, GitHub Actions and Docker base images. Actions and base images are pinned by digest.
 
 <a id="ref-coding-standards"></a>
