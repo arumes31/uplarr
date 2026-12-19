@@ -283,6 +283,33 @@ func TestResolveAuthPassword(t *testing.T) {
 			}
 		}
 	})
+	t.Run("replaces a blank password file with private storage", func(t *testing.T) {
+		unsetEnv(t, "AUTH_PASSWORD")
+		unsetEnv(t, "ALLOW_NO_AUTH")
+		dir := t.TempDir()
+		path := filepath.Join(dir, authPasswordFile)
+		if err := os.WriteFile(path, []byte(" \n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0644); err != nil {
+			t.Fatal(err)
+		}
+		password, err := resolveAuthPassword(dir)
+		if err != nil || password == "" {
+			t.Fatalf("could not replace the blank password file: %v", err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || strings.TrimSpace(string(data)) != password {
+			t.Fatalf("generated password is not available in the setup file: %v", err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+			t.Fatalf("password file mode = %o, want 0600", info.Mode().Perm())
+		}
+	})
 }
 
 func TestRunBindsLoopbackByDefault(t *testing.T) {
