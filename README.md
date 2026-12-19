@@ -93,7 +93,7 @@ docker run -d \
 ```
 
 > [!NOTE]
-> Without `AUTH_PASSWORD`, a random Web UI password is generated on first start. Read it from the log (`docker logs uplarr`) or with `docker exec uplarr cat /config/.auth_password`.
+> Without `AUTH_PASSWORD`, a random Web UI password is generated on first start. It is not logged. Authorized host or container operators can read the owner-only file with `docker exec uplarr cat /config/.auth_password`. If an earlier first-start log was shared, replace that credential with a newly provisioned `AUTH_PASSWORD`.
 
 ### Docker Compose
 
@@ -124,7 +124,7 @@ Open [http://localhost:8080](http://localhost:8080). Run from source, the app li
 | `CONFIG_DIR` | Directory for application state (queue) | `./config` |
 | `WEB_PORT` | Port for the Web GUI | `8080` |
 | `BIND_ADDR` | Interface the Web GUI listens on (the Docker image sets `0.0.0.0`) | `127.0.0.1` |
-| `AUTH_PASSWORD` | Password for Web UI authentication. If empty, a random password is generated on first start, logged once and stored in `CONFIG_DIR/.auth_password` | (generated) |
+| `AUTH_PASSWORD` | Password for Web UI authentication. If empty, a random password is generated on first start and stored only in the owner-only `CONFIG_DIR/.auth_password` file | (generated) |
 | `ALLOW_NO_AUTH` | Set to `true` to run without any Web UI password (not recommended) | `false` |
 | `TRUST_PROXY` | Trust `X-Forwarded-Proto`/`X-Forwarded-For` from a single reverse proxy in front of Uplarr | `false` |
 | `SSH_KNOWN_HOSTS` | known_hosts file used to verify SFTP host keys | `CONFIG_DIR/known_hosts` |

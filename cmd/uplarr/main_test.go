@@ -7,9 +7,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
+	"uplarr/internal/logger"
 	"uplarr/internal/models"
 	"uplarr/internal/queue"
 )
@@ -244,13 +247,40 @@ func TestResolveAuthPassword(t *testing.T) {
 		unsetEnv(t, "AUTH_PASSWORD")
 		unsetEnv(t, "ALLOW_NO_AUTH")
 		dir := filepath.Join(t.TempDir(), "config")
+		logs := logger.Subscribe()
+		defer logger.Unsubscribe(logs)
 		first, err := resolveAuthPassword(dir)
 		if err != nil || len(first) < 16 {
-			t.Fatalf("got %q, %v", first, err)
+			t.Fatalf("could not generate a password: %v", err)
+		}
+		file := filepath.Join(dir, authPasswordFile)
+		data, err := os.ReadFile(file)
+		if err != nil || strings.TrimSpace(string(data)) != first {
+			t.Fatalf("generated password is not available in the setup file: %v", err)
+		}
+		info, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+			t.Fatalf("password file mode = %o, want 0600", info.Mode().Perm())
 		}
 		second, err := resolveAuthPassword(dir)
 		if err != nil || second != first {
-			t.Fatalf("expected stored password to be reused, got %q, %v", second, err)
+			t.Fatalf("expected stored password to be reused: %v", err)
+		}
+		for range 2 {
+			select {
+			case entry := <-logs:
+				if strings.Contains(entry, first) {
+					t.Fatal("generated password must not appear in logs")
+				}
+				if !strings.Contains(entry, authPasswordFile) {
+					t.Fatal("logs should name the protected retrieval file")
+				}
+			default:
+				t.Fatal("expected a safe retrieval notice")
+			}
 		}
 	})
 }

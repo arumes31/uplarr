@@ -85,7 +85,7 @@ func runHTTPServer(ctx context.Context, server *http.Server) error {
 
 // resolveAuthPassword returns the Web UI password. Running without one must be
 // requested explicitly with ALLOW_NO_AUTH=true; otherwise a random password is
-// generated on first start, stored in the config directory and logged once.
+// generated on first start and stored in the config directory.
 func resolveAuthPassword(configDir string) (string, error) {
 	if pw := getEnv("AUTH_PASSWORD", ""); pw != "" {
 		return pw, nil
@@ -121,7 +121,7 @@ func resolveAuthPassword(configDir string) (string, error) {
 	if err := root.WriteFile(authPasswordFile, []byte(pw+"\n"), 0600); err != nil {
 		return "", fmt.Errorf("store generated password: %w", err)
 	}
-	logger.Warn(fmt.Sprintf("AUTH_PASSWORD not set; generated a Web UI password and stored it in %s: %s", filepath.Join(configDir, authPasswordFile), pw))
+	logger.Warn(fmt.Sprintf("AUTH_PASSWORD not set; generated a Web UI password. Retrieve it from the owner-only file %s", filepath.Join(configDir, authPasswordFile)))
 	return pw, nil
 }
 
