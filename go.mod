@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/pkg/sftp v1.13.13
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	golang.org/x/time v0.16.0
 )
 
