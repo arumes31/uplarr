@@ -17,13 +17,13 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /uplarr ./cmd/uplarr
 
-FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 # The minimum versions fail the build instead of shipping a stale cached upgrade
 # layer (CVE-2026-140044 busybox, CVE-2026-107494 and CVE-2026-124709 openssl).
 RUN apk --no-cache upgrade \
     && apk --no-cache add ca-certificates tzdata \
-        'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' \
+        'busybox>=1.38.0-r13' 'busybox-binsh>=1.38.0-r13' 'ssl_client>=1.38.0-r13' \
         'libssl3>=3.5.10-r0' 'libcrypto3>=3.5.10-r0' \
     && mkdir -p /app /config /data \
     && chown -R 10001:10001 /app /config /data

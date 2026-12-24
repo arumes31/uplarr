@@ -66,7 +66,7 @@ docker compose -f docker-compose.ghcr.yml up -d
 docker compose -f docker-compose.ghcr.yml logs uplarr
 ```
 
-Open [localhost:8080](http://localhost:8080). If you did not set `AUTH_PASSWORD`, read the generated password from the log or `/config/.auth_password` privately. Review the [security notes](guide/README.md#ref-security) before exposing the service.
+Open [localhost:8080](http://localhost:8080). If you did not set `AUTH_PASSWORD`, read the generated password from `/config/.auth_password` (`docker exec uplarr cat /config/.auth_password`); it is not logged. Review the [security notes](guide/README.md#ref-security) before exposing the service.
 
 ## Installation
 

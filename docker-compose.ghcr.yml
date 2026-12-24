@@ -22,7 +22,7 @@ services:
       # The directory for application state (queue, etc.)
       - CONFIG_DIR=/config
       # Web UI password. If empty, a random one is generated on first start,
-      # logged once and stored in /config/.auth_password.
+      # not logged; retrieve it from /config/.auth_password.
       - AUTH_PASSWORD=${AUTH_PASSWORD:-}
     volumes:
       # PERSISTENT CONFIG: Store your background queue and settings here.

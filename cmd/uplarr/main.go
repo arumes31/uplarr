@@ -85,7 +85,7 @@ func runHTTPServer(ctx context.Context, server *http.Server) error {
 
 // resolveAuthPassword returns the Web UI password. Running without one must be
 // requested explicitly with ALLOW_NO_AUTH=true; otherwise a random password is
-// generated on first start, stored in the config directory and logged once.
+// generated on first start and stored in the config directory.
 func resolveAuthPassword(configDir string) (string, error) {
 	if pw := getEnv("AUTH_PASSWORD", ""); pw != "" {
 		return pw, nil
@@ -106,6 +106,9 @@ func resolveAuthPassword(configDir string) (string, error) {
 
 	data, err := root.ReadFile(authPasswordFile)
 	if err == nil && strings.TrimSpace(string(data)) != "" {
+		if err := root.Chmod(authPasswordFile, 0600); err != nil {
+			return "", fmt.Errorf("restrict generated password file: %w", err)
+		}
 		logger.Info(fmt.Sprintf("AUTH_PASSWORD not set; using the generated password stored in %s", filepath.Join(configDir, authPasswordFile)))
 		return strings.TrimSpace(string(data)), nil
 	}
@@ -118,11 +121,33 @@ func resolveAuthPassword(configDir string) (string, error) {
 		return "", fmt.Errorf("generate password: %w", err)
 	}
 	pw := base64.RawURLEncoding.EncodeToString(b)
-	if err := root.WriteFile(authPasswordFile, []byte(pw+"\n"), 0600); err != nil {
-		return "", fmt.Errorf("store generated password: %w", err)
+	if err := storeAuthPassword(root, pw); err != nil {
+		return "", err
 	}
-	logger.Warn(fmt.Sprintf("AUTH_PASSWORD not set; generated a Web UI password and stored it in %s: %s", filepath.Join(configDir, authPasswordFile), pw))
+	logger.Warn(fmt.Sprintf("AUTH_PASSWORD not set; generated a Web UI password. Retrieve it from %s", filepath.Join(configDir, authPasswordFile)))
 	return pw, nil
+}
+
+// Publish through a new private file. Truncating a pre-existing blank file
+// would retain wide permissions until a separate chmod, exposing the password.
+func storeAuthPassword(root *os.Root, password string) error {
+	name := authPasswordFile + "." + rand.Text()
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return fmt.Errorf("create generated password file: %w", err)
+	}
+	defer func() { _ = root.Remove(name) }()
+	if _, err := f.WriteString(password + "\n"); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write generated password file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close generated password file: %w", err)
+	}
+	if err := root.Rename(name, authPasswordFile); err != nil {
+		return fmt.Errorf("store generated password: %w", err)
+	}
+	return nil
 }
 
 func Run() error {
