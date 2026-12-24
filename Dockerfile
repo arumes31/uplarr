@@ -23,7 +23,7 @@ FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c
 # layer (CVE-2026-140044 busybox, CVE-2026-107494 and CVE-2026-124709 openssl).
 RUN apk --no-cache upgrade \
     && apk --no-cache add ca-certificates tzdata \
-        'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32' \
+        'busybox>=1.38.0-r13' 'busybox-binsh>=1.38.0-r13' 'ssl_client>=1.38.0-r13' \
         'libssl3>=3.5.10-r0' 'libcrypto3>=3.5.10-r0' \
     && mkdir -p /app /config /data \
     && chown -R 10001:10001 /app /config /data
